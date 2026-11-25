@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.1-beta
-// @description  Manual assistance for editors: the script proposes draft segments over Street View coverage gaps. Every draft must be reviewed by the editor, aligned to the road centerline, and confirmed against the latest satellite imagery before WME's native Save. Nothing is ever saved automatically, and no existing road is modified. Built to assist a human editor, not to mass-edit: the tool proposes, the editor decides.
+// @version      1.0.2-beta
+// @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
 // @homepageURL  https://github.com/dinkaftac/wme-sv-road-assistant
@@ -117,29 +117,54 @@
         cellPx: 2,
         showGuide: false,
         responsibilityAcknowledged: false,
-        responsibilityAcknowledgedAt: 0
+        responsibilityAcknowledgedAt: 0,
+        workflowMode: 'direct', // 'direct' | 'gated'
+        forceResetConvert: false,
+        debug: false // NEW: verbose logging
     };
     let sdk = null;
     const Log = {
-        debug: (() => {
+        _debug: (() => {
             try {
                 return localStorage.getItem('wme-svra-debug') === '1';
             } catch (e) {
                 return false;
             }
         })(),
+        _ring: [],
+        _push(level, a) {
+            let line;
+            try {
+                line = a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ');
+            } catch (e) {
+                line = a.map((x) => String(x)).join(' ');
+            }
+            this._ring.push(`${new Date().toISOString()} [${level}] ${line}`);
+            if (this._ring.length > 200)
+                this._ring.shift();
+        },
+        get debug() {
+            return !!Settings.get('debug') || this._debug;
+        },
         d(...a) {
+            this._push('D', a);
             if (this.debug)
                 console.debug(`[${SCRIPT_NAME}]`, ...a);
         },
         i(...a) {
+            this._push('I', a);
             console.info(`[${SCRIPT_NAME}]`, ...a);
         },
         w(...a) {
+            this._push('W', a);
             console.warn(`[${SCRIPT_NAME}]`, ...a);
         },
         e(...a) {
+            this._push('E', a);
             console.error(`[${SCRIPT_NAME}]`, ...a);
+        },
+        dump() {
+            return this._ring.join('\n');
         }
     };
     function safe(label, fn, fallback) {
@@ -1132,7 +1157,8 @@
             },
             trash: [],
             scanning: false,
-            editorRank: 0
+            editorRank: 0,
+            gatedUntilSaved: false // NEW — set after a Convert pass in 'gated' mode
         };
         const nextId = (p) => `${p}-${String(++State.counters[p]).padStart(3, '0')}`;
         const idNum = (id) => parseInt(String(id).split('-')[1], 10) || 0;
@@ -1372,6 +1398,73 @@
             didWeEnableIt: false, // NEW: true only if we flipped it OFF→ON this pass
             lastOffAt: 0,
             unsupported: false, // true when the SDK rejects this layer name
+            // in SuggestionLayer
+            OWN_KEY: 'wme-svra-sugg-owned',
+            _owned() {
+                try {
+                    return localStorage.getItem(this.OWN_KEY) === '1';
+                } catch (e) {
+                    return false;
+                }
+            },
+            _setOwned(v) {
+                try {
+                    v ? localStorage.setItem(this.OWN_KEY, '1') : localStorage.removeItem(this.OWN_KEY);
+                } catch (e) {}
+            },
+
+            async begin() {
+                if (this.active === 0) {
+                    const current = await this._read();
+                    const leftover = current === true && this._owned(); // we turned it on in an earlier run and never got it off
+                    this.wasOnBeforeRun = (current === true || current === null) && !leftover;
+                    this.didWeEnableIt = leftover;
+                    Log.i(`suggestion layer before run: ${current === true ? 'ON' : 'OFF'} (raw=${current})${leftover ? ' [left on by us earlier]' : ''}`);
+                }
+                this.active++;
+                if (!this.wasOnBeforeRun && !this.didWeEnableIt) {
+                    if ((await this._read()) !== true) {
+                        if (await this._setOnce(true)) {
+                            this.didWeEnableIt = true;
+                            this._setOwned(true);
+                        }
+                        const t0 = Date.now();
+                        while (Date.now() - t0 < 3000) {
+                            if ((await this._read()) === true)
+                                break;
+                            await sleep(150);
+                        }
+                    }
+                }
+            },
+
+            async end() {
+                this.active = Math.max(0, this.active - 1);
+                if (this.active > 0)
+                    return;
+                const weOwn = this.didWeEnableIt;
+                this.wasOnBeforeRun = null;
+                this.didWeEnableIt = false;
+                if (!weOwn)
+                    return;
+
+                for (let i = 0; i < 4; i++) {
+                    await this._setOnce(false);
+                    await sleep(600);
+                    if ((await this._read()) === true) {
+                        Log.w(`still ON after attempt ${i + 1}`);
+                        continue;
+                    }
+                    await sleep(1500); // WME may re-show it when data reloads
+                    if ((await this._read()) !== true) {
+                        this._setOwned(false);
+                        Log.i('suggestion layer disabled and stayed off');
+                        return;
+                    }
+                    Log.w('layer came back ON after disable; retrying');
+                }
+                UI.notify('Could not turn the suggestion layer off. Please untick "Edit Suggestions" in the layer menu.', 'warn');
+            },
 
             async _read() {
                 try {
@@ -1409,66 +1502,6 @@
                     this.lastOffAt = Date.now();
                 Log.i(`WME suggestion layer ${want ? 'enabled' : 'disabled'}`);
                 return true;
-            },
-
-            async begin() {
-                if (this.active === 0) {
-                    const current = await this._read();
-                    // Trust a "true" reading even right after our disable — WME
-                    // sometimes reports stale state, but if the user really has
-                    // it on, we must not disable at the end.
-                    // null = the SDK cannot read this layer: never touch it.
-                    this.wasOnBeforeRun = current === true || current === null;
-                    this.didWeEnableIt = false;
-                    Log.i(`suggestion layer before run: ${current === true ? 'ON' : 'OFF'} (raw=${current})`);
-                }
-                this.active++;
-
-                if (!this.wasOnBeforeRun) {
-                    // Only flip on if the user's own state was OFF.
-                    // If it was already ON, don't touch it — they own it.
-                    const nowIsOn = await this._read();
-                    if (nowIsOn !== true) {
-                        if (await this._setOnce(true)) {
-                            this.didWeEnableIt = true;
-                            Log.i('we enabled the layer this pass; will disable when done');
-                        }
-                        // Wait until the SDK reports ON, up to 3s
-                        const t0 = Date.now();
-                        while (Date.now() - t0 < 3000) {
-                            if (await this._read() === true)
-                                break;
-                            await sleep(150);
-                        }
-                    }
-                }
-            },
-
-            async end() {
-                this.active = Math.max(0, this.active - 1);
-                if (this.active > 0)
-                    return;
-
-                const weOwn = this.didWeEnableIt;
-                this.wasOnBeforeRun = null;
-                this.didWeEnableIt = false;
-                if (!weOwn) {
-                    Log.i('suggestion layer: not disabled (user owns it or was already ON)');
-                    return;
-                }
-
-                // We turned it on → we should turn it off, with retries.
-                for (let i = 0; i < 3; i++) {
-                    await this._setOnce(false);
-                    await sleep(400);
-                    const now = await this._read();
-                    if (now !== true) {
-                        Log.i('suggestion layer disabled cleanly');
-                        return;
-                    }
-                    Log.w('suggestion layer still ON after disable attempt ' + (i + 1));
-                }
-                UI.notify('Could not turn the suggestion layer off. Please untick "Edit Suggestions" in the layer menu.', 'warn');
             },
 
             async init() {
@@ -1754,11 +1787,21 @@
                     UI.setBusy(true, 'Waiting for WME to finish loading the roads...'); {
                         let prevN = -1,
                         stable = 0;
-                        const giveUp = Date.now() + 3000;
+                        const t0w = Date.now();
+                        let giveUp = t0w + 3000;
                         while (Date.now() < giveUp) {
                             await WazeData.refresh(true);
                             const n = WazeData.inBox(await MapUtil.extent()).length;
-                            const quiet = Date.now() - MapLoad.lastAt >= 900;
+                            if (n === 0)
+                                giveUp = Math.max(giveUp, t0w + 12000); // no roads yet: WME is probably still loading them, so wait longer
+                            let loading = false;
+                            try {
+                                let l = sdk.State.isMapLoading();
+                                if (isPromise(l))
+                                    l = await l;
+                                loading = !!l;
+                            } catch (e) { /* older WME: ignore */ }
+                            const quiet = Date.now() - MapLoad.lastAt >= 900 && !loading;
                             const need = (n === 0 && WazeData.all().length === 0) ? 6 : 2;
                             if (n === prevN && quiet) {
                                 if (++stable >= need)
@@ -1868,8 +1911,8 @@
                     const t = this._scanTiming || {};
                     Log.i(`scan timings: total ${Math.round(performance.now() - t0)} ms, fetch+decode ${t.fetchMs ?? '?'} ms for ${t.tiles ?? '?'} tiles, ` +
 `candidates: ${stats.added} new / ${stats.merged} merged / ${stats.split} split / ${stats.duplicate} dup`);
-                    UI.notify(`Rescan: ${cleared} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} continued, ${stats.split} split, ${stats.duplicate} dup. Candidates: ${this.liveCount()}.${inView ? '' : ' (No mapped roads in view.)'}`,
-                        stats.added || stats.merged ? 'ok' : 'info');
+                    UI.notify(`Rescan: ${cleared} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} continued, ${stats.split} split, ${stats.duplicate} dup. Candidates: ${this.liveCount()}.${inView ? '' : ' WARNING: no mapped roads were loaded in view, so the existing-road check could not run. New candidates may lie on top of mapped roads. Wait for the roads to draw, then Scan again.'}}`,
+                        !inView ? 'warn' : (stats.added || stats.merged ? 'ok' : 'info'));
                     UI.changed();
                     return stats.added + stats.merged;
                 } catch (err) {
@@ -2507,6 +2550,18 @@
                 return mergedCount;
             },
 
+            mostlyOnMapped(c) { // true when 60%+ of the candidate lies within the detection radius of an already-mapped road
+                const det = Settings.get('detectionRadius');
+                const pool = WazeData.inBox(Geo.bboxPad(Geo.bbox(c.coords), det));
+                if (!pool.length)
+                    return false;
+                const pts = Geo.densify(c.coords, 6);
+                let n = 0;
+                for (const p of pts)
+                    if (WazeData.nearest(p, det, pool))
+                        n++;
+                return pts.length > 0 && n / pts.length >= 0.6;
+            },
             pruneMapped() {
                 const det = Settings.get('detectionRadius');
                 const allCands = [...State.candidates.values()].filter(c => c.status === 'Candidate');
@@ -2532,6 +2587,8 @@
 
                 for (const c of allCands) {
                     if (c.status !== 'Candidate')
+                        continue;
+                    if (c.selected) // NEW: never prune a ticked candidate
                         continue;
 
                     const pts = Geo.densify(c.coords, 10);
@@ -2577,13 +2634,12 @@
                 for (const c of allCands) {
                     if (c.status !== 'Candidate')
                         continue;
+                    if (c.selected) // NEW: never prune a ticked candidate
+                        continue;
 
-                    // Gather all roads AND draft segments
-                    const roadPool = WazeData.inBox(Geo.bboxPad(Geo.bbox(c.coords), det));
-                    const drafts = [...State.generated.values()].filter(g => g.status === 'OK' || g.status === 'Needs Manual Review').map(g => ({
-                            coords: g.coords
-                        }));
-                    const combinedPool = roadPool.concat(drafts);
+                    // Only real mapped roads — do NOT prune a candidate because of our own
+                    // unsaved drafts, otherwise the 2nd, 3rd, … Convert clicks do nothing.
+                    const combinedPool = WazeData.inBox(Geo.bboxPad(Geo.bbox(c.coords), det));
 
                     if (!combinedPool.length)
                         continue;
@@ -2796,6 +2852,25 @@
                 return [...State.generated.values()].filter((g) => g.status !== 'Undone');
             },
 
+            // NEW — drafts from this script still pending in WME
+            unverifiedCount() {
+                return [...State.generated.values()]
+                .filter((g) => g.segmentIds && g.segmentIds.length
+                     && g.status !== 'Saved'
+                     && g.status !== 'Undone'
+                     && g.status !== 'Error')
+                .length;
+            },
+
+            // NEW — true when Flow B is active AND the user still has unsaved drafts
+            gated() {
+                if (Settings.get('workflowMode') !== 'gated')
+                    return false;
+                if (!State.gatedUntilSaved)
+                    return false;
+                return this.unverifiedCount() > 0;
+            },
+
             candSnapshot(c) {
                 return {
                     id: c.id,
@@ -2981,8 +3056,25 @@
                 };
             },
             async convertSelected(isContinuation = false) {
+                // NEW — Force reset: clear the busy/gated state immediately
+                if (!isContinuation && Settings.get('forceResetConvert')) {
+                    this.busy = false;
+                    this._waiting = false;
+                    State.gatedUntilSaved = false;
+                    Settings.set('forceResetConvert', false);
+                    UI.refresh();
+                }
+
                 if (this.busy || this._waiting)
                     return;
+
+                // NEW — Flow B gate: refuse while unsaved drafts from a previous pass exist
+                if (this.gated()) {
+                    const n = this.unverifiedCount();
+                    UI.notify(`Gated workflow: ${n} draft(s) from the previous pass are still unsaved. Save them in WME before converting again.`, 'warn');
+                    UI.toast(`Save the ${n} pending draft(s) first.`, 'warn', 6000);
+                    return;
+                }
 
                 let picked = Candidates.selected();
                 if (!picked.length) {
@@ -2998,14 +3090,25 @@
                     this._waiting = true;
                     try {
                         await WazeData.refresh(true);
-                        const pruned = Candidates.pruneMapped();
-                        if (pruned.removed || pruned.split) {
-                            UI.notify(`${pruned.removed} candidate(s) removed, ${pruned.split} split.`, 'warn');
-                            UI.changed();
-                        }
+                        // Do NOT prune here. After the first pass, State.generated contains
+                        // our own drafts with status 'OK'; pruneMapped() would delete any
+                        // ticked candidate within detectionRadius of them, silently making
+                        // the 2nd/3rd/… Convert clicks do nothing. Scan already prunes.
                         picked = Candidates.selected();
                         if (!picked.length)
                             return;
+                        {   // last safety net: never create a draft on top of a road that is already mapped (ticks are removed, nothing is deleted)
+                            const onMapped = picked.filter((c) => Candidates.mostlyOnMapped(c));
+                            if (onMapped.length) {
+                                onMapped.forEach((c) => { c.selected = false; });
+                                Log.i(`Convert: un-ticked ${onMapped.length} candidate(s) that lie on an already-mapped road: ${onMapped.map((c) => c.id).join(', ')}`);
+                                UI.notify(`${onMapped.length} ticked candidate(s) are already on a mapped road and were un-ticked: ${onMapped.map((c) => c.id).join(', ')}.`, 'warn');
+                                UI.changed();
+                                picked = Candidates.selected();
+                                if (!picked.length)
+                                    return;
+                            }
+                        }
 
                         const pending = await this.pendingCount();
 
@@ -3027,20 +3130,20 @@
                         if (remindAt > 0) {
                             if (pending >= remindAt) {
                                 if (!this._remindFired) {
-                                    notes.push(`You have ${pending} unsaved edits in WME (your reminder is set at ${remindAt}; script default 30). Finish aligning, connecting and saving the current drafts before adding more, so no work is lost. This is only a reminder; Convert continues.`);
+                                    notes.push(`You have ${pending} unsaved edits in WME (reminder threshold: ${remindAt}). Align, connect and save the current drafts before adding more. This is a reminder only; Convert continues.`);
                                     this._remindFired = true;
                                 }
                             } else
                                 this._remindFired = false;
                         }
                         const pct = Math.max(0, Number(Settings.get('unverifiedSoftStopPct')) || 0);
-                        if (pct > 0) {
+                        if (pct > 0 && Settings.get('workflowMode') !== 'gated') { // NEW: skip in Gated mode
                             const unverified = [...State.generated.values()]
                             .filter((g) => g.segmentIds && g.segmentIds.length && g.status !== 'Saved' && g.status !== 'Undone' && g.status !== 'Error').length;
                             const thr = Math.ceil(perClickCap * pct / 100);
                             if (unverified >= thr) {
                                 if (!this._unverFired) {
-                                    notes.push(`${unverified} drafts from this script are still unsaved (reminder at ${pct}% of the per-click cap = ${thr}; script default off). Align and verify them, then Save, before converting more. This is only a reminder; Convert continues.`);
+                                    notes.push(`${unverified} drafts from this script are still unsaved (reminder at ${thr}). Align and verify them, then Save, before converting more. This is a reminder only; Convert continues.`);
                                     this._unverFired = true;
                                 }
                             } else
@@ -3147,7 +3250,13 @@
                     UI.setBusy(true, 'Restoring map view...');
                     await restoreView();
                     UI.setBusy(false);
-                    UI.notify(`${lead}${skippedNote()} Map view restored. Review each draft, align to the road centerline / satellite imagery, then press WME's Save. Nothing has been saved yet.`, run.skipped.size ? 'warn' : 'ok');
+
+                    // NEW — Flow B: gate Convert after a partial pass that still created something
+                    if (Settings.get('workflowMode') === 'gated' && (this._runCreated || 0) > 0) {
+                        State.gatedUntilSaved = true;
+                    }
+
+                    UI.notify(`${lead}${skippedNote()} Map view restored. Review and align each draft, then press WME's Save. Nothing has been saved yet.`, run.skipped.size ? 'warn' : 'ok');
                     UI.toast(`${lead}${skippedNote()}`, run.skipped.size ? 'warn' : 'ok');
                     UI.changed();
                 };
@@ -3254,6 +3363,19 @@
                     }
                 }
 
+                {   // roads near this batch are loaded now: drop any candidate that turns out to be on a mapped road
+                    await WazeData.refresh(true);
+                    const onMapped = batch.filter((c) => Candidates.mostlyOnMapped(c));
+                    if (onMapped.length) {
+                        onMapped.forEach((c) => { c.selected = false; });
+                        Log.i(`${lbl()}: skipped ${onMapped.length} candidate(s) already on a mapped road: ${onMapped.map((c) => c.id).join(', ')}`);
+                        UI.changed();
+                        batch = batch.filter((c) => !onMapped.includes(c));
+                        if (!batch.length)
+                            return skipAndContinue(firstCand, 'it is already on a mapped road');
+                    }
+                }
+
                 const rt = await Settings.roadTypeFor(Settings.get('roadPreset'));
                 let userStop = false,
                 created = 0,
@@ -3272,6 +3394,8 @@
                             userStop = true;
                             break;
                         }
+                        run.convertedThisClick = (run.convertedThisClick || 0) + 1; // NEW: per-candidate, not per-segment
+
                         const before = await editCount();
                         const pendingNow = await this.pendingCount();
 
@@ -3341,7 +3465,7 @@
                         c.status = 'Drafted';
                         c.selected = false;
                         created++;
-                        run.convertedThisClick = (run.convertedThisClick || 0) + 1;
+                        // run.convertedThisClick = (run.convertedThisClick || 0) + 1;   // REMOVED: counted above
                         row.segmentId = row.segmentIds[0] || segmentId;
                         row.countAfter = await editCount();
                         await sleep(Settings.get('convertDelayMs'));
@@ -3424,8 +3548,13 @@
                     await restoreView();
                     await sleep(300);
                     UI.setBusy(false);
-                    UI.notify(`${message}${skippedNote()} Map view restored. Review each draft, align to the road centerline / satellite imagery, then press WME's Save. Nothing has been saved yet.`, (failed || remainingCount > 0 || hitLimit || run.skipped.size) ? 'warn' : 'ok');
+                    UI.notify(`${message}${skippedNote()} Map view restored. Review and align each draft, then press WME's Save. Nothing has been saved yet.`, (failed || remainingCount > 0 || hitLimit || run.skipped.size) ? 'warn' : 'ok');
                     UI.toast(`${message}${skippedNote()}`, (failed || remainingCount > 0 || hitLimit || run.skipped.size) ? 'warn' : 'ok');
+
+                    // NEW — Flow B: gate Convert after any successful pass
+                    if (Settings.get('workflowMode') === 'gated' && created > 0) {
+                        State.gatedUntilSaved = true;
+                    }
                     UI.changed();
                 },
 
@@ -3696,6 +3825,7 @@
                 onSaved(ok) {
                     if (!ok)
                         return;
+                    State.gatedUntilSaved = false; // NEW — Flow B gate lifts on save
                     UI._checkpoint = null;
                     UI.toast('Saved. Generated segments are now normal roads.', 'ok');
                     const savedCandIds = new Set();
@@ -4227,7 +4357,7 @@
                     return new Promise((resolve) => {
                         const prevFocus = document.activeElement;
                         const riskNote = risk
-                             ? `<div class="warnbox"><b>You have a lot of unsaved edits.</b> WME's save system can occasionally fail on large batches and may report that a change is not allowed at this time. Saving every ~30 drafts is recommended to avoid losing work. Lower the <i>WME save-warning threshold</i> in Settings or Save more often if that happens.</div>`
+                             ? `<div class="warnbox"><b>You have a lot of unsaved edits.</b> Large unsaved batches can fail to save in WME. Save roughly every 30 drafts to avoid losing work, and consider lowering the save-reminder threshold in Settings.</div>`
                              : '';
                         const remainingAfter = Math.max(0, ticked - count);
                         const lead = autoBatch
@@ -4237,19 +4367,18 @@
             ${lead}${riskNote}
             <h5>What the script does</h5>
             <ul>
-              <li>Proposes a draft <b>${roadLabel}</b> segment for each ticked candidate, shaped from the Street View coverage gap.</li>
-              <li>Drafts are <b>not</b> connected to existing roads. No existing segment, junction, or turn setting is changed.</li>
-              <li><b>Nothing is saved.</b> Drafts stay pending in WME until <b>you</b> press <b>Save</b>.</li>
+              <li>Creates a draft <b>${roadLabel}</b> segment for each ticked candidate, shaped from the Street View coverage gap.</li>
+              <li>Drafts are <b>not</b> connected to existing roads. No existing segment, junction or turn setting is changed.</li>
+              <li><b>Nothing is saved.</b> Drafts stay pending until you press WME's <b>Save</b>.</li>
             </ul>
             <h5>Your responsibility before saving</h5>
             <ul>
-              <li>Align each generated segment to the <b>actual road centerline</b>.</li>
-              <li>Confirm the shape against the <b>latest satellite imagery</b>.</li>
+              <li>Align each draft to the <b>actual road centerline</b>, using GPS traces first and satellite imagery second.</li>
               <li>Connect intersections and correct geometry by hand.</li>
-              <li>Undo at any time with <b>Remove</b> in this panel, or <b>Ctrl+Z</b> in WME.</li>
+              <li>Undo at any time with <b>Remove</b> in this panel or <b>Ctrl+Z</b> in WME.</li>
               <li>Follow your local community's editing standards.</li>
             </ul>`;
-                        const ackBlock = `<label class="ack"><input type="checkbox" id="svra-dlg-ack"><span>I understand this is manual assistance, and I will align every segment to the road centerline / satellite imagery and review it before saving.</span></label>`;
+                        const ackBlock = `<label class="ack"><input type="checkbox" id="svra-dlg-ack"><span>I understand this is manual assistance. I will align every draft to GPS traces (or satellite imagery if none) and review it before pressing WME Save.</span></label>`;
                         const overlay = document.createElement('div');
                         overlay.className = 'svra-overlay';
                         overlay.innerHTML = `
@@ -4348,7 +4477,7 @@
                 _checkpointHtml() {
                     if (!this._checkpoint || !this._checkpoint.length)
                         return '';
-                    return `<div class="checkpoint"><button data-action="checkpoint-close" class="x" title="Dismiss">&#10005;</button><b>Friendly reminder</b> (never stops Convert)${this._checkpoint.map((m) => `<div>${this._esc(m)}</div>`).join('')}</div>`;
+                    return `<div class="checkpoint"><button data-action="checkpoint-close" class="x" title="Dismiss">&#10005;</button><b>Friendly reminder</b>${this._checkpoint.map((m) => `<div>${this._esc(m)}</div>`).join('')}</div>`;
                 },
                 _seamBadge(seam, endLabel) {
                     if (!seam)
@@ -4389,6 +4518,8 @@
                     const allG = gens.length > 0 && selG === gens.length;
                     const warnings = gens.filter((g) => g.errors.length || g.status === 'Needs Manual Review').length;
                     const off = this.busy ? 'disabled' : '';
+                    const gated = Generated.gated();
+                    const nUnverified = gated ? Generated.unverifiedCount() : 0;
 
                     const candRows = cands.map((c) => {
                         const seamBadges = `${c.jStart ? '<span class="jdot" title="A end is a junction"></span>' : ''}${this._seamBadge(c.seamStart, 'A end')}${c.jEnd ? '<span class="jdot" title="B end is a junction"></span>' : ''}`;
@@ -4426,22 +4557,29 @@
                     const nSel = selC + selG;
 
                     this.pane.innerHTML = `
-        <div class="top">
-          <button class="primary" data-action="scan" ${off}>Scan</button>
-          <button class="primary wide" data-action="convert" ${off || (selC ? '' : 'disabled')} title="Turn the ticked candidates into editable WME segments. Repeat as needed — the script only warns near WME's technical limit; Save clears it.">Convert${selC ? ` (${selC})` : ''}</button>
-          <button class="danger" data-action="remove-sel" ${off || (nSel ? '' : 'disabled')} title="Remove everything ticked below">Remove${nSel ? ` (${nSel})` : ''}</button>
-        </div>
-        <div class="sub" style="margin-bottom:4px">Draft proposal tool for manual editing. No automatic writes; no modification of existing map data. Built to assist a human editor, not to mass-edit: the tool proposes, the editor decides.</div>
+<div class="top">
+  <button class="primary" data-action="scan" ${off}>Scan</button>
+  <button class="primary wide" data-action="convert"
+          ${off || (selC && !gated ? '' : 'disabled')}
+          title="${gated ? `Gated workflow: ${nUnverified} draft(s) from the previous pass are still unsaved. Save them in WME, or use Force reset conversion state in Settings.` : 'Convert the ticked candidates into editable draft segments.'}">Convert${selC ? ` (${selC})` : ''}${gated ? ' — save first' : ''}</button>
+  <button class="danger" data-action="remove-sel" ${off || (nSel ? '' : 'disabled')} title="Remove everything ticked below">Remove${nSel ? ` (${nSel})` : ''}</button>
+</div>
+${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnverified} draft(s) from the previous pass are still unsaved. Save them in WME, then convert again. If the state is stuck, use <i>Force reset conversion state</i> in Settings.</div>` : ''}
+        <div class="sub" style="margin-bottom:4px">Draft proposal tool for manual editing. It never saves and never modifies existing map data. The tool proposes; the editor decides.</div>
         ${this._checkpointHtml()}
         <details class="notes"><summary>Manual review only</summary>
-        <div class="notice"><b>Manual review only.</b> The script proposes draft segments; <b>you</b> decide what to keep, correct, and save. It is not an automated editor.</div>
-        <div class="notice"><b>Before you press Save.</b> For every draft: align it to the <b>real road centerline</b>, then <b>verify its shape against the latest satellite imagery</b>. The geometry comes from a traced Street View coverage gap and is <i>not</i> final. Only WME's native <b>Save</b> commits it.</div>
-        <div class="notice"><b>What the script never does.</b> It never saves, never edits existing segments, junctions, or turn restrictions, and never connects a draft to a road. Every draft stays pending until <b>you</b> press Save, and every draft can be undone with <b>Remove</b> or <b>Ctrl+Z</b> in WME.</div>
+        <div class="notice"><b>Manual review only.</b> The script proposes draft segments. You decide what to keep, correct and save. It is not an automated editor.</div>
+        <div class="notice"><b>Align every draft before saving.</b><br>
+          <b>1. GPS traces first.</b> Where WME shows <i>GPS points</i>, align each draft to them. They are the strongest position reference available.<br>
+          <b>2. Satellite imagery second.</b> Use it when no GPS traces exist, or as a cross-check. Imagery can be offset by a few meters, so avoid relying on it alone when GPS is available.<br>
+          Draft geometry is traced from a Street View coverage gap and is a starting shape, not a final result.
+        </div>
+        <div class="notice"><b>What the script never does.</b> It never saves, never edits existing segments, junctions or turn restrictions, and never connects a draft to a road. Drafts stay pending until you press WME's <b>Save</b>. Remove a draft with <b>Remove</b> in this panel or <b>Ctrl+Z</b> in WME.</div>
         </details>
         <div class="top">
 <button class="${this.importing ? 'busy-import' : ''}" data-action="import-sug"
         ${off}
-        title="Import WME suggestions as candidates. Suggestions can be wrong or incomplete — verify each one against Street View and satellite imagery. WME's suggestion layer is enabled only while the import runs, then disabled again. Scan is independent.">
+        title="Import WME suggestions as candidates. Suggestions can be wrong or incomplete; verify each against Street View and imagery. The suggestion layer is enabled only during import.">
   ${this.importing ? 'Importing… ●' : 'Import SUG'}
 </button>
           <button class="${Coverage.visible ? 'on' : ''}" data-action="cov-toggle" title="Street View coverage layer: green = ON, grey = OFF">Street View</button>
@@ -4449,7 +4587,7 @@
         </div>
         <div id="svra-zoom" class="zoom"></div>
         <div id="svra-guide" class="zoom guide" style="display:none"></div>
-        <div id="svra-msg" class="msg ${(this.status || {}).level || ''}">${(this.status || {}).msg || `Zoom in to ${s.minScanZoom}+ &rarr; Scan &rarr; tick candidates &rarr; Convert &rarr; review &rarr; WME Save. The script warns near WME's edit limit; WME's Save clears it.`}</div>
+        <div id="svra-msg" class="msg ${(this.status || {}).level || ''}">${(this.status || {}).msg || `Zoom in to ${s.minScanZoom}+ &rarr; Scan &rarr; tick candidates &rarr; Convert &rarr; review and align &rarr; WME Save.`}</div>
         ${State.trash.length ? `<div><button data-action="restore-trash" ${off}>Restore ${State.trash.length} removed candidate(s)</button></div>` : ''}
 
         <div class="sec">
@@ -4483,6 +4621,12 @@
           <label>Zoom level when panning to convert (12-18) <input type="number" min="12" max="18" step="1" data-setting="convertZoom" value="${s.convertZoom}"></label>
           <label>Wait for map tiles before Convert (ms) <input type="number" min="500" max="10000" step="100" data-setting="tileSettleMs" value="${s.tileSettleMs}"></label>
           <label>High-lock buffer (m) <input type="number" min="0" max="100" data-setting="highLockBuffer" value="${s.highLockBuffer}"></label>
+		  <label>Editing Workflow
+  <select data-setting="workflowMode">
+    <option value="direct" ${s.workflowMode === 'direct' ? 'selected' : ''}>Direct — Convert / Edit / Save, repeat freely</option>
+    <option value="gated" ${s.workflowMode === 'gated' ? 'selected' : ''}>Gated — Convert / Edit / Save, then unlock</option>
+  </select>
+</label>
           <label>Road type <select data-setting="roadPreset">${PRESETS.map((p) => `<option value="${p.key}" ${p.key === s.roadPreset ? 'selected' : ''}>${p.label}</option>`).join('')}</select></label>
           <label><input type="checkbox" data-setting="splitAtJunctions" ${s.splitAtJunctions ? 'checked' : ''}> Split candidates at junctions (recommended)</label>
           <label><input type="checkbox" data-setting="autoSampleZoom" ${s.autoSampleZoom ? 'checked' : ''}> Auto scan resolution (scan the whole window)</label>
@@ -4498,7 +4642,23 @@
             </label>`}
 
           <label><input type="checkbox" data-setting="autoCoverage" ${s.autoCoverage ? 'checked' : ''}> Auto show/hide coverage with Street View</label>
-          <label><input type="checkbox" data-setting="responsibilityAcknowledged" ${s.responsibilityAcknowledged ? 'checked' : ''}> I have read the responsibility statement (uncheck to be asked again)</label>
+		            <label><input type="checkbox" data-setting="responsibilityAcknowledged" ${s.responsibilityAcknowledged ? 'checked' : ''}> I have read the responsibility statement (uncheck to be asked again)</label>
+          <label class="force-reset-row" style="color:var(--svra-btn-danger-fg); margin-top:8px;">
+            <button type="button" data-action="force-reset-convert" style="background:#c62828;color:#fff;border:1px solid #c62828;padding:4px 10px;border-radius:4px;cursor:pointer;font-weight:600;margin-top:4px;width:100%;">
+              Force reset conversion state
+            </button>
+            <span style="display:block;font-size:10px;color:var(--svra-fg-muted);margin-top:2px;">Use if Convert gets stuck. Clears busy/gated flags.</span>
+          </label>
+          <label style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--svra-border-soft);">
+            <input type="checkbox" data-setting="debug" ${s.debug ? 'checked' : ''}> Debug logging (console)
+            <span style="display:block;font-size:10px;color:var(--svra-fg-muted);margin-left:18px;">
+              Writes extra <code>[SV Roads]</code> lines to DevTools Console (F12). Takes effect immediately.
+            </span>
+          </label>
+          <button type="button" data-action="copy-log"
+                  style="width:100%;margin-top:4px;padding:4px 10px;border-radius:4px;cursor:pointer;">
+            Copy last 200 log lines
+          </button>
         </details>`;
                     const newDet = this.pane.querySelector('details.more');
                     if (newDet && this._settingsOpen)
@@ -4624,7 +4784,10 @@
                             UI.setConverting(true);
                             Generated.convertSelected().catch((e3) => Log.e('convert', e3)).finally(() => {
                                 Generated._stop = false;
+                                Generated.busy = false; // NEW: don't leave busy stuck if a throw escaped
+                                Generated._waiting = false; // NEW
                                 UI.setConverting(false);
+                                UI.setBusy(false); // NEW
                             });
                             break;
                         case 'zoom-cand': {
@@ -4657,6 +4820,47 @@
                             LocalUndo.clear();
                             this.restoreTrash();
                             break;
+                        case 'force-reset-convert': {
+                                Generated.busy = false;
+                                Generated._waiting = false;
+                                State.gatedUntilSaved = false;
+                                Settings.set('forceResetConvert', false);
+
+                                // Flash the button green briefly so the user sees it fired
+                                const oldBg = btn.style.background;
+                                const oldBorder = btn.style.borderColor;
+                                btn.style.background = '#00793a';
+                                btn.style.borderColor = '#00793a';
+                                btn.textContent = 'Reset done ✓';
+
+                                setTimeout(() => {
+                                    btn.style.background = oldBg || '#c62828';
+                                    btn.style.borderColor = oldBorder || '#c62828';
+                                    btn.textContent = 'Force reset conversion state';
+                                }, 1200);
+
+                                this.notify('Conversion state reset. Convert is enabled again.', 'ok');
+                                this.toast('Conversion state reset.', 'ok', 4000);
+                                this.changed();
+                                break;
+                            }
+                        case 'copy-log': {
+                                const text = Log.dump();
+                                if (!text) {
+                                    this.notify('No logs captured yet.', 'info');
+                                    break;
+                                }
+                                try {
+                                    navigator.clipboard.writeText(text);
+                                    this.notify(`Copied ${Log._ring.length} log lines to clipboard.`, 'ok');
+                                    this.toast(`Log copied (${Log._ring.length} lines).`, 'ok', 3000);
+                                } catch (e) {
+                                    // Clipboard API can be blocked; fall back to a prompt so the
+                                    // user can still copy manually.
+                                    W.prompt('Copy the log:', text);
+                                }
+                                break;
+                            }
                         default:
                             break;
                         }
@@ -4723,7 +4927,23 @@
                         val = Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : (DEFAULT_SETTINGS[key] ?? lo);
                     } else
                         val = t.value;
+                    if (key === 'forceResetConvert') {
+                        // Legacy checkbox path — force reset is now a button
+                        t.checked = false;
+                        return;
+                    }
+
                     Settings.set(key, val);
+
+                    // NEW — reset the Flow B gate if the user changes the workflow mode
+                    if (key === 'workflowMode') {
+                        if (val === 'gated' && Generated.unverifiedCount() > 0) {
+                            State.gatedUntilSaved = true;
+                        } else {
+                            State.gatedUntilSaved = false;
+                        }
+                    }
+
                     this.changed();
                     if (['autoSampleZoom', 'sampleZoom', 'maxSampleTiles', 'splitAtJunctions'].includes(key))
                         this.updateGuide();
@@ -4840,6 +5060,9 @@
                         loadTimer = setTimeout(async() => {
                             try {
                                 await WazeData.refresh();
+                                // The "selected" guard in pruneMapped prevents ticked candidates
+                                // from being removed here — no further change is required, but
+                                // we keep the refresh so unticked stale candidates get pruned.
                                 const pruned = Candidates.pruneMapped();
                                 if (pruned.removed > 0 || pruned.split > 0)
                                     UI.changed();
@@ -4855,7 +5078,18 @@
                     }));
                 ['wme-after-undo', 'wme-after-edit', 'wme-no-edits'].forEach((eventName) => sdk.Events.on({
                         eventName,
-                        eventHandler: rec
+                        eventHandler: () => {
+                            rec();
+                            // Only lift when BOTH WME has 0 pending AND our own draft list is empty
+                            if (State.gatedUntilSaved) {
+                                editCount().then((n) => {
+                                    if (n === 0 && Generated.unverifiedCount() === 0) {
+                                        State.gatedUntilSaved = false;
+                                        UI.refresh();
+                                    }
+                                }).catch(() => {});
+                            }
+                        }
                     }));
                 ['wme-data-model-objects-added', 'wme-data-model-objects-removed'].forEach((eventName) => sdk.Events.on({
                         eventName,
