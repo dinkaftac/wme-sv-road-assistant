@@ -21,6 +21,8 @@
 // @connect      mts2.google.com
 // @connect      mts3.google.com
 // @run-at       document-end
+// @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-sv-road-assistant/main/wme-sv-road-assistant.user.js
+// @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-sv-road-assistant/main/wme-sv-road-assistant.user.js
 // ==/UserScript==
 
 /* global GM_xmlhttpRequest, unsafeWindow */
@@ -5334,7 +5336,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                         SuggestionLayer,
                         sdk
                     };
-                    Log.i('Initialised v1.0.1-beta');
+                    Log.i('Initialised v1.0.5-beta');
                 } catch (err) {
                     Log.e('Initialisation failed', err);
                 }
