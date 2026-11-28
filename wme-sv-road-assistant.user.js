@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.7-beta
+// @version      1.0.8-beta
 // @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
@@ -681,7 +681,71 @@
         };
     }
 
+    // Removes backtracking spikes and short side-steps (usually left by joining two traces).
+    function deJerk(coords) {
+        if (!coords || coords.length < 3)
+            return coords;
+        const ref = coords[0][1];
+        const pts = coords.map((c) => ({
+                    c,
+                    p: Geo.xy(c, ref)
+                }));
+        const leg = (i) => Math.hypot(pts[i + 1].p[0] - pts[i].p[0], pts[i + 1].p[1] - pts[i].p[1]);
+        const turn = (i) => { // signed heading change at node i, in degrees
+            const a = pts[i - 1].p,
+            b = pts[i].p,
+            c = pts[i + 1].p;
+            const ux = b[0] - a[0],
+            uy = b[1] - a[1],
+            vx = c[0] - b[0],
+            vy = c[1] - b[1];
+            return Geo.deg(Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy));
+        };
+        for (let changed = true; changed && pts.length > 2; ) {
+            changed = false;
+            for (let i = 1; i < pts.length - 1; i++) {
+                if (Math.min(leg(i - 1), leg(i)) < 15 && (Math.abs(turn(i)) > 110 || Math.min(leg(i - 1), leg(i)) < 0.5)) {
+                    pts.splice(i, 1); // spike or doubled node
+                    changed = true;
+                    break;
+                }
+                if (i < pts.length - 2 && leg(i) < 10) {
+                    const t1 = turn(i),
+                    t2 = turn(i + 1);
+                    if (t1 * t2 < 0 && Math.abs(t1) > 35 && Math.abs(t2) > 35) {
+                        const m = [(pts[i].c[0] + pts[i + 1].c[0]) / 2, (pts[i].c[1] + pts[i + 1].c[1]) / 2];
+                        pts.splice(i, 2, {
+                            c: m,
+                            p: Geo.xy(m, ref)
+                        });
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        return pts.map((x) => x.c);
+    }
+
+    // true when two line ends point away from each other, i.e. one line continues the other
+    function continues(a, aEnd, b, bEnd) {
+        const heading = (line, end) => {
+            const l = end ? line.slice().reverse() : line;
+            let i = 1;
+            while (i < l.length - 1 && Geo.haversine(l[0], l[i]) < 12)
+                i++;
+            const p = Geo.xy(l[0], l[0][1]),
+            q = Geo.xy(l[i], l[0][1]);
+            return Geo.deg(Math.atan2(p[1] - q[1], p[0] - q[0]));
+        };
+        let diff = Math.abs(heading(a, aEnd) - heading(b, bEnd));
+        if (diff > 180)
+            diff = 360 - diff;
+        return diff >= 120;
+    }
+
     function shapeLine(coords, o) {
+        coords = deJerk(coords);
         if (!coords || coords.length < 3)
             return coords ? coords.map((c) => c.slice()) : coords;
         const opt = o || traceOpts();
@@ -728,8 +792,6 @@
         }
         S[0] = P[0];
         S[S.length - 1] = P[P.length - 1];
-        R[0] = P[0];
-        R[R.length - 1] = P[P.length - 1];
         const A = S[0],
         B = S[S.length - 1];
         let maxDev = 0;
@@ -757,7 +819,7 @@
                     st.push([s, ix], [ix, e]);
                 }
             }
-            return R.filter((_, i) => keep[i]);
+            return S.filter((_, i) => keep[i]); // smoothed positions, so jitter is not copied
         };
         let tol = Math.max(0.3, simpTol),
         out = dp(tol);
@@ -1548,6 +1610,47 @@
             return out;
         }
 
+        // The raw path zig-zags between the edges of the coverage band. Move each point
+        // to the middle of the band, then smooth it.
+        function centrePath(path, set) {
+            const MAXW = 6;
+            const raw = path.map(cellXY);
+            const last = raw.length - 1;
+            const normals = raw.map((_, i) => {
+                const a = raw[Math.max(0, i - 4)],
+                b = raw[Math.min(last, i + 4)];
+                const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+                return [-(b[1] - a[1]) / len, (b[0] - a[0]) / len];
+            });
+            const offsets = raw.map(([x, y], i) => {
+                const [nx, ny] = normals[i];
+                const reach = (dir) => {
+                    let r = 0;
+                    while (r < MAXW && set.has(cellKey(Math.round(x + dir * nx * (r + 1)), Math.round(y + dir * ny * (r + 1)))))
+                        r++;
+                    return r;
+                };
+                const l = reach(-1),
+                r = reach(1);
+                return l < MAXW && r < MAXW ? (r - l) / 2 : 0; // 0 at crossings
+            });
+            let pts = raw.map(([x, y], i) => {
+                const win = offsets.slice(Math.max(0, i - 3), i + 4).sort((p, q) => p - q);
+                const off = win[Math.floor(win.length / 2)];
+                return [x + normals[i][0] * off, y + normals[i][1] * off];
+            });
+            for (let pass = 0; pass < 2; pass++) {
+                pts = pts.map((p, i) => {
+                    const h = Math.min(2, i, last - i);
+                    if (!h)
+                        return p;
+                    const win = pts.slice(i - h, i + h + 1);
+                    return [win.reduce((s, q) => s + q[0], 0) / win.length, win.reduce((s, q) => s + q[1], 0) / win.length];
+                });
+            }
+            return pts;
+        }
+
         function extractPaths(cells, minCells) {
             // FIX #4: single pass. Each connected component contributes one diameter
             // path. The old "re-split the remainder" behaviour produced duplicate
@@ -1563,7 +1666,7 @@
                 for (let k = b; k !== null && k !== undefined; k = parent.get(k))
                     path.push(k);
                 if (path.length >= minCells)
-                    paths.push(path);
+                    paths.push(centrePath(path, comp));
             }
             return paths;
         }
@@ -1832,10 +1935,8 @@
                         Log.i(`rescan: cleared ${cleared} old candidate(s) in the scan area`);
                     const SAMPLE_ZOOM = plan.zoom;
                     const wazeSegs = WazeData.inBox(Geo.bboxPad(extent, detection + 50));
-                    const cellCenter = (k) => {
-                        const [gx, gy] = cellXY(k);
-                        return Geo.pixelToLonLat((gx + this._origin[0] + 0.5) * CELL_PX, (gy + this._origin[1] + 0.5) * CELL_PX, SAMPLE_ZOOM);
-                    };
+                    const toLonLat = ([gx, gy]) => Geo.pixelToLonLat((gx + this._origin[0] + 0.5) * CELL_PX, (gy + this._origin[1] + 0.5) * CELL_PX, SAMPLE_ZOOM);
+                    const cellCenter = (k) => toLonLat(cellXY(k));
                     const midLat = (extent[1] + extent[3]) / 2;
                     const index = wazeSegs.length ? buildRoadIndex(wazeSegs, [(extent[0] + extent[2]) / 2, midLat], Math.max(detection, 10)) : null;
                     const free = new Set();
@@ -1872,7 +1973,7 @@
                         split: 0
                     };
                     for (const path of paths) {
-                        const coords = Geo.simplify(path.map(cellCenter), 1);
+                        const coords = Geo.simplify(path.map(toLonLat), 1);
                         if (coords.length < 2 || Geo.length(coords) < Settings.get('minCandidateLength'))
                             continue;
                         this.absorb(extendToRoads(coords, wazeSegs), stats, wazeSegs);
@@ -2437,7 +2538,7 @@
                 let best = null;
                 for (let i = 0; i < 2; i++)
                     for (let k = 0; k < 2; k++) {
-                        if (flagsA[i] || flagsB[k])
+                        if (flagsA[i] || flagsB[k] || !continues(a, i, b, k))
                             continue;
                         const d = Geo.haversine(ea[i], eb[k]);
                         if (d <= m && (!best || d < best.d))
@@ -2489,21 +2590,10 @@
                             }
                         }
 
-                        if (bestDist <= 15) {
-                            // Check bearing difference
-                            const pt1 = matchType.c1End === 0 ? c1.coords[1] : c1.coords[c1.coords.length - 2];
-                            const pt2 = matchType.c2End === 0 ? c2.coords[1] : c2.coords[c2.coords.length - 2];
-                            const end1 = ends1[matchType.c1End];
-                            const end2 = ends2[matchType.c2End];
-
-                            const br1 = Math.atan2(end1[1] - pt1[1], end1[0] - pt1[0]);
-                            const br2 = Math.atan2(end2[1] - pt2[1], end2[0] - pt2[0]);
-
-                            let diff = Math.abs(br1 - br2) * 180 / Math.PI;
-                            if (diff > 180)
-                                diff = 360 - diff;
-
-                            if (diff <= 25) {
+                        // never join across a junction, or swallow a ticked candidate
+                        const atJunction = matchType && ((matchType.c1End ? c1.jEnd : c1.jStart) || (matchType.c2End ? c2.jEnd : c2.jStart));
+                        if (bestDist <= 15 && !atJunction && !c1.selected && !c2.selected) {
+                            if (continues(c1.coords, matchType.c1End, c2.coords, matchType.c2End)) {
                                 // Merge them
                                 let coords1 = c1.coords.slice();
                                 let coords2 = c2.coords.slice();
@@ -2512,7 +2602,12 @@
                                 if (matchType.c2End === 1)
                                     coords2.reverse();
 
-                                c1.coords = coords1.concat(coords2);
+                                const jStart = !!(matchType.c1End ? c1.jStart : c1.jEnd);
+                                const jEnd = !!(matchType.c2End ? c2.jStart : c2.jEnd);
+                                c1.coords = deJerk(coords1.concat(coords2));
+                                c1.jStart = jStart;
+                                c1.jEnd = jEnd;
+                                this.restampSeams(c1);
                                 c1.length = Geo.length(c1.coords);
                                 c1.source = (c1.source === 'streetview' || c2.source === 'streetview') ? 'streetview' : 'google';
 
@@ -5020,7 +5115,6 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                     eventHandler: () => {
                         UI.updateZoom();
                         UI.updateGuide();
-                        CandidateLayer.updateZoom(); // outline width is in screen pixels
                     }
                 });
                 safe('map-move-end', () => sdk.Events.on({
@@ -5098,62 +5192,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
             }
 
             /* ===== CANDIDATE VECTOR LAYER ===== */
-            const OUTLINE_HALF_PX = 9; // gap from the centreline to each outline edge, in screen pixels
-
-            // Closed ring running around a line at a fixed screen distance, so the road
-            // (or imagery) underneath stays visible.
-            function outlineRing(coords, zoom) {
-                const lat0 = coords[0][1] * Math.PI / 180;
-                const kx = 111320 * Math.cos(lat0),
-                ky = 110540; // metres per degree
-                const d = OUTLINE_HALF_PX * 156543.03 * Math.cos(lat0) / 2 ** zoom;
-                const pts = coords.map((c) => [c[0] * kx, c[1] * ky])
-                    .filter((p, i, a) => !i || Math.hypot(p[0] - a[i - 1][0], p[1] - a[i - 1][1]) > 0.01);
-                if (pts.length < 2)
-                    return null;
-                const normals = pts.slice(1).map((p, i) => {
-                    const dx = p[0] - pts[i][0],
-                    dy = p[1] - pts[i][1],
-                    len = Math.hypot(dx, dy);
-                    return [-dy / len, dx / len];
-                });
-                // extend both ends a little so the end caps do not sit on the nodes
-                const cap = (end, nrm, sign) => [end[0] + sign * nrm[1] * d, end[1] - sign * nrm[0] * d];
-                const line = pts.slice();
-                line[0] = cap(pts[0], normals[0], -1);
-                line[line.length - 1] = cap(pts[pts.length - 1], normals[normals.length - 1], 1);
-                const left = [],
-                right = [];
-                line.forEach((p, i) => {
-                    const a = normals[i - 1] || normals[i],
-                    b = normals[i] || a;
-                    let mx = a[0] + b[0],
-                    my = a[1] + b[1];
-                    const len = Math.hypot(mx, my);
-                    if (len < 1e-6) {
-                        mx = a[0];
-                        my = a[1];
-                    } else {
-                        mx /= len;
-                        my /= len;
-                    }
-                    const k = d / Math.max(mx * a[0] + my * a[1], 0.5); // limit spikes on sharp bends
-                    left.push([(p[0] + mx * k) / kx, (p[1] + my * k) / ky]);
-                    right.push([(p[0] - mx * k) / kx, (p[1] - my * k) / ky]);
-                });
-                return [...left, ...right.reverse(), left[0]];
-            }
-
             const CandidateLayer = {
-                zoom: 17,
-                updateZoom() {
-                    return MapUtil.zoom().then((z) => {
-                        if (typeof z === 'number') {
-                            this.zoom = z;
-                            this.refresh();
-                        }
-                    }).catch((e) => Log.w('candidate layer: zoom read failed', e));
-                },
                 init() {
                     try {
                         sdk.Map.addLayer({
@@ -5173,21 +5212,21 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                                     predicate: (p) => p.review && !p.selected,
                                     style: {
                                         strokeColor: '#ffb300',
-                                        strokeWidth: 2,
+                                        strokeWidth: 3,
                                         strokeDashstyle: 'dash'
                                     }
                                 }, {
                                     predicate: (p) => p.selected,
                                     style: {
                                         strokeColor: '#00cc44',
-                                        strokeWidth: 3,
+                                        strokeWidth: 4,
                                         strokeDashstyle: 'solid',
                                         strokeOpacity: 1
                                     }
                                 }, {
-                                    predicate: (p) => p.hit, // invisible, keeps click-to-tick easy
+                                    predicate: (p) => p.hit, // invisible, keeps thin lines easy to click
                                     style: {
-                                        strokeWidth: 16,
+                                        strokeWidth: 12,
                                         strokeDashstyle: 'solid',
                                         strokeOpacity: 0
                                     }
@@ -5249,33 +5288,31 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                     State.candidates.forEach((c) => {
                         if (c.status !== 'Candidate')
                             return;
+                        const shape = shapeLine(c.coords, traceOpts()); // same geometry Convert sends to WME
                         features.push({
                             type: 'Feature',
                             id: c.id + '-h-' + Math.random().toString(36).slice(2, 6),
                             geometry: {
                                 type: 'LineString',
-                                coordinates: c.coords
+                                coordinates: shape
                             },
                             properties: {
                                 hit: true
                             }
                         });
-                        const ring = outlineRing(c.coords, this.zoom);
-                        if (ring) {
-                            features.push({
-                                type: 'Feature',
-                                id: c.id + (c.selected ? '-sel-' : '-u-') + Math.random().toString(36).slice(2, 6),
-                                geometry: {
-                                    type: 'LineString',
-                                    coordinates: ring
-                                },
-                                properties: {
-                                    selected: !!c.selected,
-                                    review: !!c.review
-                                }
-                            });
-                        }
-                        const chev = flowChevron(c.coords);
+                        features.push({
+                            type: 'Feature',
+                            id: c.id + (c.selected ? '-sel-' : '-u-') + Math.random().toString(36).slice(2, 6),
+                            geometry: {
+                                type: 'LineString',
+                                coordinates: shape
+                            },
+                            properties: {
+                                selected: !!c.selected,
+                                review: !!c.review
+                            }
+                        });
+                        const chev = flowChevron(shape);
                         if (chev) {
                             features.push({
                                 type: 'Feature',
@@ -5292,7 +5329,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                                 }
                             });
                         }
-                        for (const [flag, pt] of[[c.jStart, c.coords[0]], [c.jEnd, c.coords[c.coords.length - 1]]]) {
+                        for (const [flag, pt] of[[c.jStart, shape[0]], [c.jEnd, shape[shape.length - 1]]]) {
                             if (!flag)
                                 continue;
                             features.push({
@@ -5367,7 +5404,6 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                     await WazeData.refresh();
                     Coverage.init();
                     CandidateLayer.init();
-                    await CandidateLayer.updateZoom();
                     await SuggestionLayer.init();
                     await UI.init();
                     wireMapEvents();
@@ -5388,7 +5424,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                         SuggestionLayer,
                         sdk
                     };
-                    Log.i('Initialised v1.0.7-beta');
+                    Log.i('Initialised v1.0.8-beta');
                 } catch (err) {
                     Log.e('Initialisation failed', err);
                 }
