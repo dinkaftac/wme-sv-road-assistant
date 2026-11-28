@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.3-beta
+// @version      1.0.5-beta
 // @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
