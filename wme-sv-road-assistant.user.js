@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.5-beta
+// @version      1.0.7-beta
 // @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
@@ -1392,80 +1392,60 @@
             }
         };
 
-        /* ===== WME SUGGESTION (TASK) LAYER OWNERSHIP ===== */
+        /* ===== WME SUGGESTION (TASK) LAYER: ON during import, OFF afterwards ===== */
         const SuggestionLayer = {
             visible: false,
             active: 0,
-            wasOnBeforeRun: null, // "user's own state at entry" — used for UI hint
-            didWeEnableIt: false, // NEW: true only if we flipped it OFF→ON this pass
-            lastOffAt: 0,
-            unsupported: false, // true when the SDK rejects this layer name
-            // in SuggestionLayer
-            OWN_KEY: 'wme-svra-sugg-owned',
-            _owned() {
-                try {
-                    return localStorage.getItem(this.OWN_KEY) === '1';
-                } catch (e) {
-                    return false;
-                }
+            didWeEnableIt: false, // true when this pass switched something ON (import then waits for data)
+            offBefore: new Set(), // Layer Switcher boxes that were unticked before the import
+            unsupported: false, // true when the SDK rejects the call
+
+            _toggles() {
+                return [...document.querySelectorAll('[id^="layer-switcher-"]')]
+                .filter((el) => typeof el.checked === 'boolean');
             },
-            _setOwned(v) {
-                try {
-                    v ? localStorage.setItem(this.OWN_KEY, '1') : localStorage.removeItem(this.OWN_KEY);
-                } catch (e) {}
+            // boxes (e.g. the parent "Tasks" group) that were off before and are ticked now
+            _turnedOn() {
+                return this._toggles().filter((el) => this.offBefore.has(el.id) && el.checked && !el.disabled);
             },
 
             async begin() {
-                if (this.active === 0) {
-                    const current = await this._read();
-                    const leftover = current === true && this._owned(); // we turned it on in an earlier run and never got it off
-                    this.wasOnBeforeRun = (current === true || current === null) && !leftover;
-                    this.didWeEnableIt = leftover;
-                    Log.i(`suggestion layer before run: ${current === true ? 'ON' : 'OFF'} (raw=${current})${leftover ? ' [left on by us earlier]' : ''}`);
+                if (this.active++ > 0)
+                    return;
+                this.offBefore = new Set(this._toggles().filter((el) => !el.checked).map((el) => el.id));
+                const before = await this._read();
+                // Always call it: showing the layer also switches on its parent group.
+                const ok = await this._setOnce(true);
+                const t0 = Date.now();
+                while (ok && Date.now() - t0 < 3000) {
+                    if ((await this._read()) === true)
+                        break;
+                    await sleep(150);
                 }
-                this.active++;
-                if (!this.wasOnBeforeRun && !this.didWeEnableIt) {
-                    if ((await this._read()) !== true) {
-                        if (await this._setOnce(true)) {
-                            this.didWeEnableIt = true;
-                            this._setOwned(true);
-                        }
-                        const t0 = Date.now();
-                        while (Date.now() - t0 < 3000) {
-                            if ((await this._read()) === true)
-                                break;
-                            await sleep(150);
-                        }
-                    }
-                }
+                this.didWeEnableIt = ok && (before !== true || this._turnedOn().length > 0);
+                Log.i(`suggestion layer before import: ${before}; switched on by script: ${this.didWeEnableIt}`);
             },
 
             async end() {
                 this.active = Math.max(0, this.active - 1);
                 if (this.active > 0)
                     return;
-                const weOwn = this.didWeEnableIt;
-                this.wasOnBeforeRun = null;
                 this.didWeEnableIt = false;
-                if (!weOwn)
-                    return;
-
                 for (let i = 0; i < 4; i++) {
-                    await this._setOnce(false);
-                    await sleep(600);
-                    if ((await this._read()) === true) {
-                        Log.w(`still ON after attempt ${i + 1}`);
-                        continue;
-                    }
+                    await this._setOnce(false); // 1. suggestion layer off
+                    await sleep(400);
+                    this._turnedOn().forEach((el) => { // 2. parent group back off
+                        Log.i(`unticking ${el.id}`);
+                        el.click();
+                    });
                     await sleep(1500); // WME may re-show it when data reloads
-                    if ((await this._read()) !== true) {
-                        this._setOwned(false);
-                        Log.i('suggestion layer disabled and stayed off');
+                    if ((await this._read()) !== true && !this._turnedOn().length) {
+                        Log.i('suggestion/task layer disabled after import');
                         return;
                     }
-                    Log.w('layer came back ON after disable; retrying');
+                    Log.w(`layer still ON after attempt ${i + 1}; retrying`);
                 }
-                UI.notify('Could not turn the suggestion layer off. Please untick "Edit Suggestions" in the layer menu.', 'warn');
+                UI.notify('Could not turn the task layer off. Please untick it in the layer menu.', 'warn');
             },
 
             async _read() {
@@ -1473,7 +1453,7 @@
                     let v = sdk.LayerSwitcher.getWMELayerVisibility({
                         layerName: LAYER_WME_SUGGESTIONS
                     });
-                    if (v && typeof v.then === 'function')
+                    if (isPromise(v))
                         v = await v;
                     return typeof v === 'boolean' ? v : null;
                 } catch (err) {
@@ -1483,32 +1463,26 @@
                 }
             },
 
-            // The SDK runs in 'async' mode, so set/get return Promises. The call must be
-            // awaited, otherwise a rejection (e.g. an unknown WmeLayerName) escapes try/catch
-            // and the log wrongly says "enabled"/"disabled".
+            // The SDK runs in 'async' mode, so the call must be awaited,
+            // otherwise a rejection escapes try/catch.
             async _setOnce(want) {
                 try {
-                    const r = sdk.LayerSwitcher.setWMELayerVisibility({
+                    await sdk.LayerSwitcher.setWMELayerVisibility({
                         layerName: LAYER_WME_SUGGESTIONS,
                         isVisible: want
                     });
-                    if (isPromise(r))
-                        await r;
                 } catch (err) {
                     this.unsupported = true;
                     Log.e('sugg layer visibility change failed', err);
                     return false;
                 }
                 this.visible = want;
-                if (!want)
-                    this.lastOffAt = Date.now();
                 Log.i(`WME suggestion layer ${want ? 'enabled' : 'disabled'}`);
                 return true;
             },
 
             async init() {
-                const current = await this._read();
-                this.visible = current === null ? false : !!current;
+                this.visible = (await this._read()) === true;
             }
         };
         /* ===== CELL / PATH EXTRACTION ===== */
@@ -5046,6 +5020,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                     eventHandler: () => {
                         UI.updateZoom();
                         UI.updateGuide();
+                        CandidateLayer.updateZoom(); // outline width is in screen pixels
                     }
                 });
                 safe('map-move-end', () => sdk.Events.on({
@@ -5123,7 +5098,62 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
             }
 
             /* ===== CANDIDATE VECTOR LAYER ===== */
+            const OUTLINE_HALF_PX = 9; // gap from the centreline to each outline edge, in screen pixels
+
+            // Closed ring running around a line at a fixed screen distance, so the road
+            // (or imagery) underneath stays visible.
+            function outlineRing(coords, zoom) {
+                const lat0 = coords[0][1] * Math.PI / 180;
+                const kx = 111320 * Math.cos(lat0),
+                ky = 110540; // metres per degree
+                const d = OUTLINE_HALF_PX * 156543.03 * Math.cos(lat0) / 2 ** zoom;
+                const pts = coords.map((c) => [c[0] * kx, c[1] * ky])
+                    .filter((p, i, a) => !i || Math.hypot(p[0] - a[i - 1][0], p[1] - a[i - 1][1]) > 0.01);
+                if (pts.length < 2)
+                    return null;
+                const normals = pts.slice(1).map((p, i) => {
+                    const dx = p[0] - pts[i][0],
+                    dy = p[1] - pts[i][1],
+                    len = Math.hypot(dx, dy);
+                    return [-dy / len, dx / len];
+                });
+                // extend both ends a little so the end caps do not sit on the nodes
+                const cap = (end, nrm, sign) => [end[0] + sign * nrm[1] * d, end[1] - sign * nrm[0] * d];
+                const line = pts.slice();
+                line[0] = cap(pts[0], normals[0], -1);
+                line[line.length - 1] = cap(pts[pts.length - 1], normals[normals.length - 1], 1);
+                const left = [],
+                right = [];
+                line.forEach((p, i) => {
+                    const a = normals[i - 1] || normals[i],
+                    b = normals[i] || a;
+                    let mx = a[0] + b[0],
+                    my = a[1] + b[1];
+                    const len = Math.hypot(mx, my);
+                    if (len < 1e-6) {
+                        mx = a[0];
+                        my = a[1];
+                    } else {
+                        mx /= len;
+                        my /= len;
+                    }
+                    const k = d / Math.max(mx * a[0] + my * a[1], 0.5); // limit spikes on sharp bends
+                    left.push([(p[0] + mx * k) / kx, (p[1] + my * k) / ky]);
+                    right.push([(p[0] - mx * k) / kx, (p[1] - my * k) / ky]);
+                });
+                return [...left, ...right.reverse(), left[0]];
+            }
+
             const CandidateLayer = {
+                zoom: 17,
+                updateZoom() {
+                    return MapUtil.zoom().then((z) => {
+                        if (typeof z === 'number') {
+                            this.zoom = z;
+                            this.refresh();
+                        }
+                    }).catch((e) => Log.w('candidate layer: zoom read failed', e));
+                },
                 init() {
                     try {
                         sdk.Map.addLayer({
@@ -5132,7 +5162,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                             styleRules: [{
                                     style: {
                                         strokeColor: '#ff6600',
-                                        strokeWidth: 4,
+                                        strokeWidth: 2,
                                         strokeDashstyle: 'dash',
                                         strokeOpacity: 1,
                                         pointRadius: 6,
@@ -5143,16 +5173,23 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                                     predicate: (p) => p.review && !p.selected,
                                     style: {
                                         strokeColor: '#ffb300',
-                                        strokeWidth: 5,
+                                        strokeWidth: 2,
                                         strokeDashstyle: 'dash'
                                     }
                                 }, {
                                     predicate: (p) => p.selected,
                                     style: {
                                         strokeColor: '#00cc44',
-                                        strokeWidth: 10,
+                                        strokeWidth: 3,
                                         strokeDashstyle: 'solid',
                                         strokeOpacity: 1
+                                    }
+                                }, {
+                                    predicate: (p) => p.hit, // invisible, keeps click-to-tick easy
+                                    style: {
+                                        strokeWidth: 16,
+                                        strokeDashstyle: 'solid',
+                                        strokeOpacity: 0
                                     }
                                 }, {
                                     predicate: (p) => p.arrow,
@@ -5214,16 +5251,30 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                             return;
                         features.push({
                             type: 'Feature',
-                            id: c.id + (c.selected ? '-sel-' : '-u-') + Math.random().toString(36).slice(2, 6),
+                            id: c.id + '-h-' + Math.random().toString(36).slice(2, 6),
                             geometry: {
                                 type: 'LineString',
                                 coordinates: c.coords
                             },
                             properties: {
-                                selected: !!c.selected,
-                                review: !!c.review
+                                hit: true
                             }
                         });
+                        const ring = outlineRing(c.coords, this.zoom);
+                        if (ring) {
+                            features.push({
+                                type: 'Feature',
+                                id: c.id + (c.selected ? '-sel-' : '-u-') + Math.random().toString(36).slice(2, 6),
+                                geometry: {
+                                    type: 'LineString',
+                                    coordinates: ring
+                                },
+                                properties: {
+                                    selected: !!c.selected,
+                                    review: !!c.review
+                                }
+                            });
+                        }
                         const chev = flowChevron(c.coords);
                         if (chev) {
                             features.push({
@@ -5316,6 +5367,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                     await WazeData.refresh();
                     Coverage.init();
                     CandidateLayer.init();
+                    await CandidateLayer.updateZoom();
                     await SuggestionLayer.init();
                     await UI.init();
                     wireMapEvents();
@@ -5336,7 +5388,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                         SuggestionLayer,
                         sdk
                     };
-                    Log.i('Initialised v1.0.5-beta');
+                    Log.i('Initialised v1.0.7-beta');
                 } catch (err) {
                     Log.e('Initialisation failed', err);
                 }
