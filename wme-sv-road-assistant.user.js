@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.11-beta
+// @version      1.0.12-beta
 // @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
@@ -3467,6 +3467,39 @@
                     why
                 };
             },
+            // What WME reports about editing right now (undefined = not available).
+            async editState() {
+                const read = async(name) => {
+                    try {
+                        let v = sdk.Editing[name]();
+                        if (isPromise(v))
+                            v = await v;
+                        return v;
+                    } catch (e) {
+                        return undefined;
+                    }
+                };
+                return {
+                    editingAllowed: await read('isEditingAllowed'),
+                    drawing: await read('isDrawingInProgress'),
+                    selection: await read('getSelection'),
+                    saveMode: await read('getCurrentSaveMode'),
+                    practice: await read('isPracticeModeOn'),
+                    snapshot: await read('isSnapshotModeOn'),
+                    unsaved: await read('getUnsavedChangesCount')
+                };
+            },
+
+            blockedReason(st) {
+                if (st.drawing === true)
+                    return 'a drawing is in progress in WME (finish it or press Esc)';
+                if (st.snapshot === true)
+                    return 'WME is in snapshot (live map) view';
+                if (st.editingAllowed === false)
+                    return 'WME says editing is not allowed right now';
+                return null;
+            },
+
             async convertSelected(isContinuation = false) {
                 // NEW — Force reset: clear the busy/gated state immediately
                 if (!isContinuation && Settings.get('forceResetConvert')) {
@@ -3802,6 +3835,14 @@
                 }
 
                 const rt = await Settings.roadTypeFor(Settings.get('roadPreset'));
+                {
+                    const st = await this.editState();
+                    const why = this.blockedReason(st);
+                    if (why) {
+                        Log.w(`Convert stopped: ${why}`, st);
+                        return finishNow(`${this._runCreated || 0} draft segment(s) created. Stopped because ${why}. Candidates stay ticked.`);
+                    }
+                }
                 let userStop = false,
                 created = 0,
                 failed = 0,
@@ -3828,28 +3869,62 @@
 
                         const coords = shapeLine(c.coords, traceOpts());
                         let segmentId;
-                        try {
-                            segmentId = sdk.DataModel.Segments.addSegment({
+                        const add = async() => {
+                            let sid = sdk.DataModel.Segments.addSegment({
                                 geometry: {
                                     type: 'LineString',
                                     coordinates: coords
                                 },
                                 roadType: rt
                             });
-                            if (isPromise(segmentId))
-                                segmentId = await segmentId;
+                            if (isPromise(sid))
+                                sid = await sid;
+                            return sid;
+                        };
+                        try {
+                            try {
+                                segmentId = await add();
+                            } catch (first) {
+                                if (!first || first.name !== 'InvalidStateError')
+                                    throw first;
+                                // one retry with nothing selected
+                                Log.w(`addSegment refused ${c.id}; clearing the selection and retrying once`, await this.editState());
+                                try {
+                                    let cs = sdk.Editing.clearSelection();
+                                    if (isPromise(cs))
+                                        await cs;
+                                } catch (e) { /* not available */ }
+                                await sleep(800);
+                                segmentId = await add();
+                                Log.i(`${c.id}: created on the retry after clearing the selection`);
+                            }
                         } catch (err) {
+                            const st = await this.editState();
+                            const ext = await MapUtil.extent();
+                            Log.e('addSegment failed', c.id, `${err && err.name}: ${(err && err.message) || 'no message'}`, {
+                                ...st,
+                                zoom: await MapUtil.zoom(),
+                                metres: Math.round(Geo.length(coords)),
+                                nodes: coords.length,
+                                wholeLineInView: this._ptsInside(coords, ext),
+                                insideEditableArea: EditArea.polys ? EditArea.allows(coords) : 'unknown'
+                            });
                             failed++;
+                            if (this.blockedReason(st)) { // not the candidate's fault: leave it ticked
+                                stoppedAt = c;
+                                break;
+                            }
                             consecFail++;
-                            Log.e('addSegment failed', c.id, err);
-                            c.review = 'WME refused to create this draft';
+                            run.failStreak = (run.failStreak || 0) + 1;
+                            c.review = `WME refused to create this draft (${(err && (err.message || err.name)) || 'unknown'})`;
                             c.selected = false;
-                            if (consecFail >= 3) {
+                            if (consecFail >= 3 || run.failStreak >= 3) {
                                 stoppedAt = c;
                                 break;
                             }
                             continue;
                         }
+                        run.failStreak = 0;
                         consecFail = 0;
 
                         if (c.oneWay) {
@@ -3928,7 +4003,7 @@
                     const remainingCount = Candidates.selected().filter((x) => !run.skipped.has(x.id)).length;
                     const budgetRemaining = (run.clickBudget ?? Infinity) - (run.convertedThisClick ?? 0);
                     const more = remainingCount > 0
-                         && !stoppedAt && !failed && !hitLimit && !userStop
+                         && !stoppedAt && !hitLimit && !userStop
                          && budgetRemaining > 0;
 
                     let message = (run.n > 1 || more)
@@ -5781,7 +5856,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                         SuggestionLayer,
                         sdk
                     };
-                    Log.i('Initialised v1.0.11-beta');
+                    Log.i('Initialised v1.0.12-beta');
                 } catch (err) {
                     Log.e('Initialisation failed', err);
                 }
