@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.8-beta
+// @version      1.0.10-beta
 // @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
@@ -894,11 +894,37 @@
     const lockOf = (s) => (typeof s.lockRank === 'number' ? s.lockRank : (typeof s.rank === 'number' ? s.rank : 0));
     const lockLabel = (r) => `L${r + 1}`;
 
+    /* ===== OVERLAP WITH MAPPED ROADS ===== */
+    function runsAlongRoad(pts, pool, maxM, minRunM = 25) {
+        const axis = (a, b) => Geo.deg(Math.atan2(b[1] - a[1], (b[0] - a[0]) * Math.cos(Geo.rad(a[1]))));
+        const parallel = pts.map((p, i) => {
+            const hit = WazeData.nearest(p, maxM, pool);
+            if (!hit)
+                return false;
+            const mine = axis(pts[Math.max(0, i - 2)], pts[Math.min(pts.length - 1, i + 2)]);
+            const road = axis(hit.seg.coords[hit.index], hit.seg.coords[hit.index + 1]);
+            const diff = Math.abs(mine - road) % 180;
+            return Math.min(diff, 180 - diff) <= 30;
+        });
+        const out = pts.map(() => false);
+        for (let i = 0; i < pts.length; i++) {
+            if (!parallel[i])
+                continue;
+            let j = i;
+            while (j + 1 < pts.length && parallel[j + 1])
+                j++;
+            if (Geo.length(pts.slice(i, j + 1)) >= minRunM)
+                out.fill(true, i, j + 1);
+            i = j;
+        }
+        return out;
+    }
+
     /* ===== END EXTENSION ===== */
     function extendToRoads(coords, pool) {
         if (!coords || coords.length < 2 || !pool || !pool.length)
             return coords;
-        const maxGap = (Settings.get('detectionRadius') || 20) + 8;
+        const maxGap = Candidates.radiusFor() + 8;
         const out = coords.slice();
         const tryEnd = (atStart) => {
             const idx = atStart ? 0 : out.length - 1;
@@ -1555,34 +1581,6 @@
             return [(k - gy) / CELL_KEY, gy];
         };
 
-        function bfs(start, set) {
-            const parent = new Map([[start, null]]);
-            const dist = new Map([[start, 0]]);
-            const queue = [start];
-            let far = start;
-            for (let h = 0; h < queue.length; h++) {
-                const k = queue[h];
-                const [gx, gy] = cellXY(k);
-                for (let dx = -1; dx <= 1; dx++)
-                    for (let dy = -1; dy <= 1; dy++) {
-                        if (!dx && !dy)
-                            continue;
-                        const nk = cellKey(gx + dx, gy + dy);
-                        if (!set.has(nk) || parent.has(nk))
-                            continue;
-                        parent.set(nk, k);
-                        dist.set(nk, dist.get(k) + 1);
-                        queue.push(nk);
-                        if (dist.get(nk) > dist.get(far))
-                            far = nk;
-                    }
-            }
-            return {
-                far,
-                parent
-            };
-        }
-
         function components(set) {
             const seen = new Set(),
             out = [];
@@ -1610,65 +1608,249 @@
             return out;
         }
 
-        // The raw path zig-zags between the edges of the coverage band. Move each point
-        // to the middle of the band, then smooth it.
-        function centrePath(path, set) {
-            const MAXW = 6;
-            const raw = path.map(cellXY);
-            const last = raw.length - 1;
-            const normals = raw.map((_, i) => {
-                const a = raw[Math.max(0, i - 4)],
-                b = raw[Math.min(last, i + 4)];
-                const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
-                return [-(b[1] - a[1]) / len, (b[0] - a[0]) / len];
+        // Neighbour offsets, clockwise from north.
+        const RING = [[0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]];
+
+        // Zhang-Suen thinning: shrink the coverage band to a one-cell centre line.
+        function thin(cells) {
+            const set = new Set(cells);
+            for (let changed = true; changed; ) {
+                changed = false;
+                for (const step of[0, 1]) {
+                    const drop = [];
+                    for (const k of set) {
+                        const [x, y] = cellXY(k);
+                        const p = RING.map(([dx, dy]) => (set.has(cellKey(x + dx, y + dy)) ? 1 : 0));
+                        const count = p.reduce((s, v) => s + v, 0);
+                        if (count < 2 || count > 6)
+                            continue;
+                        let rises = 0;
+                        for (let i = 0; i < 8; i++)
+                            if (!p[i] && p[(i + 1) % 8])
+                                rises++;
+                        if (rises !== 1)
+                            continue;
+                        const [n, , e, , so, , w] = p;
+                        if (step === 0 ? (n && e && so) || (e && so && w) : (n && e && w) || (n && so && w))
+                            continue;
+                        drop.push(k);
+                    }
+                    drop.forEach((k) => set.delete(k));
+                    if (drop.length)
+                        changed = true;
+                }
+            }
+            return set;
+        }
+
+        // Turns a centre line into junctions (nodes) and the stretches between them (edges).
+        function lineGraph(skel) {
+            const links = new Map();
+            for (const k of skel) {
+                const [x, y] = cellXY(k);
+                const has = (dx, dy) => skel.has(cellKey(x + dx, y + dy));
+                links.set(k, RING.filter(([dx, dy]) => has(dx, dy) && !(dx && dy && (has(dx, 0) || has(0, dy))))
+                    .map(([dx, dy]) => cellKey(x + dx, y + dy)));
+            }
+            const nodeOf = new Map(),
+            nodes = [];
+            const addNode = (members) => {
+                const xy = members.map(cellXY);
+                members.forEach((m) => nodeOf.set(m, nodes.length));
+                nodes.push({
+                    members,
+                    p: [xy.reduce((s, q) => s + q[0], 0) / xy.length, xy.reduce((s, q) => s + q[1], 0) / xy.length]
+                });
+            };
+            for (const [k, l] of links) {
+                if (nodeOf.has(k) || l.length === 2 || !l.length)
+                    continue;
+                const members = [k];
+                if (l.length > 2) {
+                    const seen = new Set(members);
+                    for (let h = 0; h < members.length; h++)
+                        for (const n of links.get(members[h]))
+                            if (!seen.has(n) && links.get(n).length > 2) {
+                                seen.add(n);
+                                members.push(n);
+                            }
+                }
+                addNode(members);
+            }
+            const edges = [],
+            used = new Set();
+            const walk = (from, next) => {
+                const a = nodeOf.get(from);
+                const pts = [nodes[a].p];
+                let prev = from,
+                cur = next;
+                while (!nodeOf.has(cur)) {
+                    used.add(cur);
+                    pts.push(cellXY(cur));
+                    const n = links.get(cur).find((x) => x !== prev);
+                    prev = cur;
+                    cur = n;
+                }
+                const b = nodeOf.get(cur);
+                pts.push(nodes[b].p);
+                edges.push({
+                    a,
+                    b,
+                    pts
+                });
+            };
+            const direct = new Set();
+            const fromNode = (node) => {
+                for (const m of node.members)
+                    for (const n of links.get(m)) {
+                        if (!nodeOf.has(n)) {
+                            if (!used.has(n))
+                                walk(m, n);
+                        } else if (nodeOf.get(n) !== nodeOf.get(m)) {
+                            const key = [nodeOf.get(m), nodeOf.get(n)].sort().join('-');
+                            if (!direct.has(key)) {
+                                direct.add(key);
+                                walk(m, n);
+                            }
+                        }
+                    }
+            };
+            nodes.slice().forEach(fromNode);
+            for (const [k, l] of links) // closed loops with no junction on them
+                if (l.length === 2 && !used.has(k) && !nodeOf.has(k)) {
+                    addNode([k]);
+                    fromNode(nodes[nodes.length - 1]);
+                }
+            return {
+                nodes,
+                edges
+            };
+        }
+
+        const runLength = (pts) => pts.slice(1).reduce((s, p, i) => s + Math.hypot(p[0] - pts[i][0], p[1] - pts[i][1]), 0);
+
+        // Chains edges into whole streets: at each junction the straightest pair continues.
+        function chainStreets({ nodes, edges }, width) {
+            const degree = () => {
+                const d = new Map();
+                edges.forEach((e) => [e.a, e.b].forEach((n) => d.set(n, (d.get(n) || 0) + 1)));
+                return d;
+            };
+            const deg = degree();
+            // thinning leaves small whiskers on the sides of a band
+            edges = edges.filter((e) => {
+                const tail = (deg.get(e.a) === 1 && deg.get(e.b) > 2) || (deg.get(e.b) === 1 && deg.get(e.a) > 2);
+                return !(tail && runLength(e.pts) < width * 1.5 + 2);
             });
-            const offsets = raw.map(([x, y], i) => {
-                const [nx, ny] = normals[i];
-                const reach = (dir) => {
-                    let r = 0;
-                    while (r < MAXW && set.has(cellKey(Math.round(x + dir * nx * (r + 1)), Math.round(y + dir * ny * (r + 1)))))
-                        r++;
-                    return r;
+            // a crossroads often thins to two junctions a few cells apart: join them
+            const root = nodes.map((_, i) => i);
+            const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
+            const d2 = degree();
+            edges = edges.filter((e) => {
+                if (d2.get(e.a) > 2 && d2.get(e.b) > 2 && runLength(e.pts) < width + 2) {
+                    root[find(e.a)] = find(e.b);
+                    return false;
+                }
+                return true;
+            });
+            const groups = new Map();
+            nodes.forEach((n, i) => {
+                const r = find(i);
+                if (!groups.has(r))
+                    groups.set(r, []);
+                groups.get(r).push(n.p);
+            });
+            edges.forEach((e) => {
+                e.a = find(e.a);
+                e.b = find(e.b);
+                const mid = (n) => {
+                    const g = groups.get(n);
+                    return [g.reduce((s, p) => s + p[0], 0) / g.length, g.reduce((s, p) => s + p[1], 0) / g.length];
                 };
-                const l = reach(-1),
-                r = reach(1);
-                return l < MAXW && r < MAXW ? (r - l) / 2 : 0; // 0 at crossings
+                e.pts = [mid(e.a), ...e.pts.slice(1, -1), mid(e.b)];
             });
-            let pts = raw.map(([x, y], i) => {
-                const win = offsets.slice(Math.max(0, i - 3), i + 4).sort((p, q) => p - q);
-                const off = win[Math.floor(win.length / 2)];
-                return [x + normals[i][0] * off, y + normals[i][1] * off];
-            });
+            const ends = new Map(); // node -> edge ends touching it
+            edges.forEach((e, i) => [0, 1].forEach((side) => {
+                    const n = side ? e.b : e.a;
+                    const pts = side ? e.pts.slice().reverse() : e.pts;
+                    const look = pts[Math.min(pts.length - 1, Math.round(width) + 6)];
+                    if (!ends.has(n))
+                        ends.set(n, []);
+                    ends.get(n).push({
+                        key: i * 2 + side,
+                        angle: Math.atan2(look[1] - pts[0][1], look[0] - pts[0][0])
+                    });
+                }));
+            const partner = new Map();
+            for (const list of ends.values()) {
+                const options = [];
+                for (let i = 0; i < list.length; i++)
+                    for (let j = i + 1; j < list.length; j++) {
+                        let gap = Math.abs(list[i].angle - list[j].angle);
+                        if (gap > Math.PI)
+                            gap = 2 * Math.PI - gap;
+                        const bend = 180 - Geo.deg(gap);
+                        if (list.length === 2 || bend <= 45)
+                            options.push([bend, list[i].key, list[j].key]);
+                    }
+                for (const [, x, y] of options.sort((p, q) => p[0] - q[0]))
+                    if (!partner.has(x) && !partner.has(y)) {
+                        partner.set(x, y);
+                        partner.set(y, x);
+                    }
+            }
+            const done = new Set(),
+            streets = [];
+            const follow = (key) => {
+                let pts = [];
+                for (let k = key; k !== undefined; k = partner.get(k ^ 1)) {
+                    const i = k >> 1;
+                    if (done.has(i))
+                        break;
+                    done.add(i);
+                    const part = k & 1 ? edges[i].pts.slice().reverse() : edges[i].pts;
+                    pts = pts.concat(pts.length ? part.slice(1) : part);
+                }
+                if (pts.length > 1)
+                    streets.push(pts);
+            };
+            for (let k = 0; k < edges.length * 2; k++)
+                if (!partner.has(k) && !done.has(k >> 1))
+                    follow(k);
+            for (let k = 0; k < edges.length * 2; k += 2) // loops
+                if (!done.has(k >> 1))
+                    follow(k);
+            return streets;
+        }
+
+        function smoothTrace(pts) {
+            const last = pts.length - 1;
+            let out = pts;
             for (let pass = 0; pass < 2; pass++) {
-                pts = pts.map((p, i) => {
+                out = out.map((p, i) => {
                     const h = Math.min(2, i, last - i);
                     if (!h)
                         return p;
-                    const win = pts.slice(i - h, i + h + 1);
+                    const win = out.slice(i - h, i + h + 1);
                     return [win.reduce((s, q) => s + q[0], 0) / win.length, win.reduce((s, q) => s + q[1], 0) / win.length];
                 });
             }
-            return pts;
+            return out;
         }
 
+        // One path per street (cell coordinates), longest first.
         function extractPaths(cells, minCells) {
-            // FIX #4: single pass. Each connected component contributes one diameter
-            // path. The old "re-split the remainder" behaviour produced duplicate
-            // fragments that mergeCandidates then had to reconcile; skipping it
-            // loses nothing and removes an O(n²) pattern.
             const paths = [];
             for (const comp of components(cells)) {
                 if (comp.size < minCells)
                     continue;
-                const a = bfs(comp.values().next().value, comp).far;
-                const { far: b, parent } = bfs(a, comp);
-                const path = [];
-                for (let k = b; k !== null && k !== undefined; k = parent.get(k))
-                    path.push(k);
-                if (path.length >= minCells)
-                    paths.push(centrePath(path, comp));
+                const skel = thin(comp);
+                const width = Math.min(12, comp.size / Math.max(1, skel.size));
+                for (const street of chainStreets(lineGraph(skel), width))
+                    if (runLength(street) >= minCells - 1)
+                        paths.push(smoothTrace(street));
             }
-            return paths;
+            return paths.sort((p, q) => runLength(q) - runLength(p));
         }
 
         /* ===== MAP-LOAD WAITER ===== */
@@ -1715,7 +1897,33 @@
             }
         };
         /* ===== CANDIDATES ===== */
+        const CITY_ZOOM = 17; // from this map zoom, Scan and Import SUG use tighter distances
         const Candidates = {
+            _pass: null, // limits for the scan or import in progress
+            limits(mapZoom) {
+                const radius = Settings.get('detectionRadius'),
+                minLen = Settings.get('minCandidateLength');
+                return mapZoom >= CITY_ZOOM ? {
+                    city: true,
+                    radius: Math.min(radius, 8),
+                    minLen: Math.min(minLen, 20),
+                    cover: 6,
+                    spacing: 10
+                } : {
+                    city: false,
+                    radius,
+                    minLen,
+                    cover: 12,
+                    spacing: Math.max(radius, 25)
+                };
+            },
+            // each candidate keeps the radius it was created with, so later checks do not delete it
+            radiusFor(c) {
+                return (c && c.radius) || (this._pass ? this._pass.radius : Settings.get('detectionRadius'));
+            },
+            minLen() {
+                return this._pass ? this._pass.minLen : Settings.get('minCandidateLength');
+            },
             _canvas: null,
             _ctx: null,
             _getCanvas() {
@@ -1899,14 +2107,16 @@
                         await WazeData.refresh(true);
                     }
                     const inView = WazeData.inBox(extent).length;
-                    Log.i(`scan: ${WazeData.all().length} roads known to the script, ${inView} in view`);
+                    Log.i(`scan: ${WazeData.all().length} roads known to the script, ${inView} in view, zoom ${await MapUtil.zoom()}`);
                     if (State.candidates.size) {
                         const pruned = Candidates.pruneMapped();
                         if (pruned.removed > 0)
                             Log.i(`Removed ${pruned.removed} invalid candidate(s).`);
                     }
 
-                    const detection = Settings.get('detectionRadius');
+                    const mapZoom = await MapUtil.zoom();
+                    this._pass = this.limits(mapZoom);
+                    const detection = this._pass.radius;
                     const plan = planScan(extent);
                     const cells = await this.sampleCoverage(plan);
                     extent = plan.extent;
@@ -1950,7 +2160,7 @@
                     }
                     const candIndex = candSegs.length ? buildRoadIndex(candSegs.map((e) => ({
                                     coords: e
-                                })), [(extent[0] + extent[2]) / 2, midLat], Math.max(detection, 25)) : null;
+                                })), [(extent[0] + extent[2]) / 2, midLat], this._pass.spacing) : null;
 
                     for (const k of cells) {
                         const c = cellCenter(k);
@@ -1958,12 +2168,12 @@
                             continue;
                         if (index && index.near(c[0], c[1], detection))
                             continue;
-                        if (candIndex && candIndex.near(c[0], c[1], Math.max(detection, 25)))
+                        if (candIndex && candIndex.near(c[0], c[1], this._pass.spacing))
                             continue;
                         free.add(k);
                     }
                     const cellM = (CELL_PX * 156543.03392 * Math.cos(Geo.rad(midLat))) / 2 ** SAMPLE_ZOOM;
-                    const minCells = Math.max(4, Math.ceil(Settings.get('minCandidateLength') / cellM));
+                    const minCells = Math.max(4, Math.ceil(this._pass.minLen / cellM));
                     const paths = extractPaths(free, minCells);
                     const stats = {
                         added: 0,
@@ -1974,7 +2184,7 @@
                     };
                     for (const path of paths) {
                         const coords = Geo.simplify(path.map(toLonLat), 1);
-                        if (coords.length < 2 || Geo.length(coords) < Settings.get('minCandidateLength'))
+                        if (coords.length < 2 || Geo.length(coords) < this._pass.minLen)
                             continue;
                         this.absorb(extendToRoads(coords, wazeSegs), stats, wazeSegs);
                     }
@@ -1988,7 +2198,7 @@
                     const t = this._scanTiming || {};
                     Log.i(`scan timings: total ${Math.round(performance.now() - t0)} ms, fetch+decode ${t.fetchMs ?? '?'} ms for ${t.tiles ?? '?'} tiles, ` +
 `candidates: ${stats.added} new / ${stats.merged} merged / ${stats.split} split / ${stats.duplicate} dup`);
-                    UI.notify(`Rescan: ${cleared} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} continued, ${stats.split} split, ${stats.duplicate} dup. Candidates: ${this.liveCount()}.${inView ? '' : ' WARNING: no mapped roads were loaded in view, so the existing-road check could not run. New candidates may lie on top of mapped roads. Wait for the roads to draw, then Scan again.'}}`,
+                    UI.notify(`${this._pass.city ? 'City mode. ' : ''}Rescan: ${cleared} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} continued, ${stats.split} split, ${stats.duplicate} dup. Candidates: ${this.liveCount()}.${inView ? '' : ' WARNING: no mapped roads were loaded in view, so the existing-road check could not run. New candidates may lie on top of mapped roads. Wait for the roads to draw, then Scan again.'}}`,
                         !inView ? 'warn' : (stats.added || stats.merged ? 'ok' : 'info'));
                     UI.changed();
                     return stats.added + stats.merged;
@@ -1997,6 +2207,7 @@
                     UI.notify(`Scan failed: ${err.message}`, 'err');
                     return 0;
                 } finally {
+                    this._pass = null;
                     State.scanning = false;
                     UI.setBusy(false);
                     clearScanFrame();
@@ -2150,7 +2361,8 @@
                     const previous = list.length ? this.clearInFrame(ext, 'google') : [];
                     if (State.candidates.size)
                         this.pruneMapped();
-                    const wazeSegs = WazeData.inBox(Geo.bboxPad(ext, Settings.get('detectionRadius') + 50));
+                    this._pass = this.limits(await MapUtil.zoom());
+                    const wazeSegs = WazeData.inBox(Geo.bboxPad(ext, this._pass.radius + 50));
                     const stats = {
                         added: 0,
                         merged: 0,
@@ -2176,7 +2388,7 @@
                     this.pruneMapped();
                     const kept = this.carryOver(previous);
                     const short = list.length - stats.added - stats.merged - stats.duplicate;
-                    UI.notify(`Suggestions in view: ${list.length} open. ${previous.length} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} merged, ${stats.duplicate} already listed${short > 0 ? `, ${short} skipped (shorter than ${Settings.get('minCandidateLength')} m or already on a mapped road)` : ''}. Candidates: ${this.liveCount()}.`,
+                    UI.notify(`Suggestions in view: ${list.length} open. ${previous.length} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} merged, ${stats.duplicate} already listed${short > 0 ? `, ${short} skipped (shorter than ${this.minLen()} m or already on a mapped road)` : ''}. Candidates: ${this.liveCount()}.`,
                         stats.added || stats.merged ? 'ok' : 'info');
                     return stats.added + stats.merged;
                 } catch (err) {
@@ -2184,6 +2396,7 @@
                     UI.notify(`Import failed: ${err.message}`, 'err');
                     return 0;
                 } finally {
+                    this._pass = null;
                     State.scanning = false;
                     try {
                         await SuggestionLayer.end();
@@ -2275,7 +2488,7 @@
             },
 
             absorb(coords, stats, wazeSegs) {
-                const COVER = 12;
+                const COVER = this._pass ? this._pass.cover : 12;
                 const pts = Geo.densify(coords, 3);
                 const candSegs = [];
                 for (const c of State.candidates.values()) {
@@ -2339,8 +2552,8 @@
                     return;
                 }
 
-                const pool = wazeSegs && wazeSegs.length ? wazeSegs : WazeData.inBox(Geo.bboxPad(Geo.bbox(coords), Settings.get('detectionRadius') + 30));
-                const cuts = Junctions.detect(coords, pool, Settings.get('detectionRadius'));
+                const pool = wazeSegs && wazeSegs.length ? wazeSegs : WazeData.inBox(Geo.bboxPad(Geo.bbox(coords), this.radiusFor() + 30));
+                const cuts = Junctions.detect(coords, pool, this.radiusFor());
                 const pieces = Junctions.split(coords, cuts);
 
                 if (pieces.length > 1)
@@ -2389,7 +2602,7 @@
                     return false;
                 };
                 const isCov = piecePts.map(lookup);
-                const minLen = Settings.get('minCandidateLength');
+                const minLen = this.minLen();
                 const out = [];
                 let i = 0;
                 while (i < piecePts.length) {
@@ -2417,7 +2630,7 @@
             place(piece, review, stats, origStart, origEnd, junctionInfo) {
                 if (!piece || piece.length < 2)
                     return false;
-                if (Geo.length(piece) < Settings.get('minCandidateLength'))
+                if (Geo.length(piece) < this.minLen())
                     return false;
 
                 const live = [...State.candidates.values()].filter((c) => c.status === 'Candidate');
@@ -2479,6 +2692,7 @@
                     status: 'Candidate',
                     connected: false,
                     source: this._importSource || 'streetview',
+                    radius: this.radiusFor(),
                     review: review || null,
                     origStart: os,
                     origEnd: oe,
@@ -2622,7 +2836,7 @@
             },
 
             mostlyOnMapped(c) { // true when 60%+ of the candidate lies within the detection radius of an already-mapped road
-                const det = Settings.get('detectionRadius');
+                const det = this.radiusFor(c);
                 const pool = WazeData.inBox(Geo.bboxPad(Geo.bbox(c.coords), det));
                 if (!pool.length)
                     return false;
@@ -2633,8 +2847,19 @@
                         n++;
                 return pts.length > 0 && n / pts.length >= 0.6;
             },
+            // After a save: remove candidates that now lie on saved roads, ticked ones included.
+            async dropMapped() {
+                WazeData.invalidate();
+                await WazeData.refresh(true);
+                State.candidates.forEach((c) => {
+                    if (c.status === 'Candidate' && c.selected && this.mostlyOnMapped(c))
+                        c.selected = false;
+                });
+                const r = this.pruneMapped();
+                Log.i(`road check after save: ${r.removed} candidate(s) removed, ${r.split} trimmed`);
+                UI.changed();
+            },
             pruneMapped() {
-                const det = Settings.get('detectionRadius');
                 const allCands = [...State.candidates.values()].filter(c => c.status === 'Candidate');
                 if (!allCands.length)
                     return {
@@ -2665,7 +2890,7 @@
                     const pts = Geo.densify(c.coords, 10);
                     const hitIds = new Map();
                     for (const p of pts) {
-                        const id = index.nearMatch(p[0], p[1], 12);
+                        const id = index.nearMatch(p[0], p[1], Math.min(12, this.radiusFor(c)));
                         if (id && id !== c.id)
                             hitIds.set(id, (hitIds.get(id) || 0) + 1);
                     }
@@ -2708,6 +2933,7 @@
                     if (c.selected) // NEW: never prune a ticked candidate
                         continue;
 
+                    const det = this.radiusFor(c);
                     // Only real mapped roads — do NOT prune a candidate because of our own
                     // unsaved drafts, otherwise the 2nd, 3rd, … Convert clicks do nothing.
                     const combinedPool = WazeData.inBox(Geo.bboxPad(Geo.bbox(c.coords), det));
@@ -2732,6 +2958,12 @@
                     // Partial Split
                     const fine = Geo.densify(c.coords, 3);
                     const on = fine.map((p) => !!WazeData.nearest(p, 3, combinedPool));
+                    // Also cut stretches that run alongside a mapped road inside the detection radius.
+                    // Crossings and side roads leaving at an angle are not "alongside".
+                    runsAlongRoad(fine, combinedPool, det).forEach((v, i) => {
+                        if (v)
+                            on[i] = true;
+                    });
 
                     // Ignore stubs at ends
                     for (let i = 0; i < on.length; i++) {
@@ -2750,7 +2982,7 @@
                     if (!on.some(Boolean))
                         continue; // Fully clean
 
-                    const minLen = Settings.get('minCandidateLength');
+                    const minLen = c.radius && c.radius < Settings.get('detectionRadius') ? Math.min(20, Settings.get('minCandidateLength')) : this.minLen();
                     const runs = [];
                     let cur = [];
                     for (let i = 0; i < fine.length; i++) {
@@ -2954,6 +3186,7 @@
                     flowLocked: !!c.flowLocked,
                     jStart: !!c.jStart,
                     jEnd: !!c.jEnd,
+                    radius: c.radius,
                     seamStart: c.seamStart || {
                         state: 'clean'
                     },
@@ -2968,7 +3201,7 @@
                 const live = State.candidates.get(snap.id);
                 if (live && live.status === 'Candidate')
                     return false;
-                const det = Settings.get('detectionRadius');
+                const det = Candidates.radiusFor(snap);
                 const segs = WazeData.inBox(Geo.bboxPad(Geo.bbox(snap.coords), det));
                 if (segs.length) {
                     const pts = Geo.densify(snap.coords, 6);
@@ -3920,6 +4153,7 @@
                     UI.notify('Saved. The generated segments are now normal roads.', 'ok');
                     UI.changed();
                     setTimeout(() => this.reconcile().catch(() => {}), 800);
+                    setTimeout(() => Candidates.dropMapped().catch((e) => Log.w('post-save road check failed', e)), 1500);
                 },
 
                 onIdsChanged(list) {
@@ -5130,7 +5364,9 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                         clearTimeout(loadTimer);
                         loadTimer = setTimeout(async() => {
                             try {
-                                await WazeData.refresh();
+                                if (State.scanning || Generated.busy)
+                                    return; // scan and convert refresh the roads themselves
+                                await WazeData.refresh(true); // not the cached list: new roads have just arrived
                                 // The "selected" guard in pruneMapped prevents ticked candidates
                                 // from being removed here — no further change is required, but
                                 // we keep the refresh so unticked stale candidates get pruned.
@@ -5424,7 +5660,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                         SuggestionLayer,
                         sdk
                     };
-                    Log.i('Initialised v1.0.8-beta');
+                    Log.i('Initialised v1.0.10-beta');
                 } catch (err) {
                     Log.e('Initialisation failed', err);
                 }
