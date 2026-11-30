@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.10-beta
+// @version      1.0.11-beta
 // @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
@@ -893,6 +893,65 @@
     }
     const lockOf = (s) => (typeof s.lockRank === 'number' ? s.lockRank : (typeof s.rank === 'number' ? s.rank : 0));
     const lockLabel = (r) => `L${r + 1}`;
+
+    /* ===== EDITABLE AREA ===== */
+    // WME rejects segments drawn outside the editor's managed / drive areas.
+    const EditArea = {
+        polys: null, // null = unknown, so nothing is filtered
+        async load() {
+            try {
+                let info = sdk.State.getUserInfo();
+                if (isPromise(info))
+                    info = await info;
+                const polys = ((info && info.editableAreas) || [])
+                .map((a) => a && a.geometry && a.geometry.coordinates)
+                .filter((rings) => rings && rings[0] && rings[0].length > 2);
+                polys.forEach((rings) => { rings.bbox = Geo.bbox(rings[0]); }); // quick rejection
+                this.polys = polys.length ? polys : null;
+            } catch (err) {
+                this.polys = null;
+                Log.w('could not read the editable area', err);
+            }
+            Log.i(this.polys ? `editable area: ${this.polys.length} polygon(s)` : 'editable area unknown: candidates are not limited to it');
+            return !!this.polys;
+        },
+        _inRing([x, y], ring) {
+            let inside = false;
+            for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+                const [xi, yi] = ring[i],
+                [xj, yj] = ring[j];
+                if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi)
+                    inside = !inside;
+            }
+            return inside;
+        },
+        contains(p) {
+            return this.polys.some((rings) => p[0] >= rings.bbox[0] && p[0] <= rings.bbox[2] && p[1] >= rings.bbox[1] && p[1] <= rings.bbox[3]
+                 && this._inRing(p, rings[0]) && !rings.slice(1).some((hole) => this._inRing(p, hole)));
+        },
+        // inside, and at least marginM away from the boundary
+        _safe(p, marginM) {
+            const dy = marginM / 110540,
+            dx = marginM / (111320 * Math.cos(Geo.rad(p[1])));
+            return [[0, 0], [dx, 0], [-dx, 0], [0, dy], [0, -dy]].every(([a, b]) => this.contains([p[0] + a, p[1] + b]));
+        },
+        allows(coords) {
+            return !this.polys || Geo.densify(coords, 3).every((p) => this._safe(p, 3));
+        },
+        // Parts of a line that lie inside. Returns the same array object when nothing is cut.
+        clip(coords) {
+            if (this.allows(coords))
+                return [coords];
+            const runs = [[]];
+            for (const p of Geo.densify(coords, 3)) {
+                if (this._safe(p, 5))
+                    runs[runs.length - 1].push(p);
+                else if (runs[runs.length - 1].length)
+                    runs.push([]);
+            }
+            return runs.filter((r) => r.length > 1).map((r) => Geo.simplify(r, 1));
+        }
+    };
 
     /* ===== OVERLAP WITH MAPPED ROADS ===== */
     function runsAlongRoad(pts, pool, maxM, minRunM = 25) {
@@ -2036,6 +2095,79 @@
                 return cells;
             },
 
+            async waitForRoads() {
+                UI.setBusy(true, 'Waiting for WME to finish loading the roads...');
+                let prevN = -1,
+                stable = 0;
+                const t0w = Date.now();
+                let giveUp = t0w + 3000;
+                while (Date.now() < giveUp) {
+                    await WazeData.refresh(true);
+                    const n = WazeData.inBox(await MapUtil.extent()).length;
+                    if (n === 0)
+                        giveUp = Math.max(giveUp, t0w + 12000); // no roads yet: WME is probably still loading them, so wait longer
+                    let loading = false;
+                    try {
+                        let l = sdk.State.isMapLoading();
+                        if (isPromise(l))
+                            l = await l;
+                        loading = !!l;
+                    } catch (e) { /* older WME: ignore */ }
+                    const quiet = Date.now() - MapLoad.lastAt >= 900 && !loading;
+                    const need = (n === 0 && WazeData.all().length === 0) ? 6 : 2;
+                    if (n === prevN && quiet) {
+                        if (++stable >= need)
+                            break;
+                    } else
+                        stable = 0;
+                    prevN = n;
+                    await sleep(500);
+                }
+                if (Date.now() >= giveUp)
+                    Log.w('road data was still changing; continuing with what is loaded');
+            },
+
+            // Cut candidates back to the editable area; delete those entirely outside it.
+            trimToEditArea() {
+                const result = {
+                    removed: 0,
+                    trimmed: 0
+                };
+                for (const c of[...State.candidates.values()]) {
+                    if (c.status !== 'Candidate')
+                        continue;
+                    const pieces = EditArea.clip(c.coords);
+                    if (pieces.length === 1 && pieces[0] === c.coords)
+                        continue;
+                    const minLen = Math.min(this.minLen(), c.radius && c.radius < Settings.get('detectionRadius') ? 20 : Infinity);
+                    const good = pieces.filter((piece) => Geo.length(piece) >= minLen);
+                    if (!good.length) {
+                        State.candidates.delete(c.id);
+                        result.removed++;
+                        continue;
+                    }
+                    good.forEach((coords, i) => {
+                        const part = i ? {
+                            ...c,
+                            id: nextId('C')
+                        } : c;
+                        part.coords = coords;
+                        part.length = Geo.length(coords);
+                        part.origStart = part.origEnd = null;
+                        part.jStart = part.jEnd = false;
+                        this.restampSeams(part);
+                        State.candidates.set(part.id, part);
+                    });
+                    result.trimmed++;
+                }
+                return result;
+            },
+            areaNote(r) {
+                if (!EditArea.polys)
+                    return ' Your editable area could not be read, so check candidates near its edge.';
+                return r.removed || r.trimmed ? ` Editable area: ${r.removed} outside removed, ${r.trimmed} trimmed at the edge.` : '';
+            },
+
             async scan() {
                 if (State.scanning) {
                     UI.notify('A scan or import is already running.', 'warn');
@@ -2071,36 +2203,7 @@
                             throw new Error(`Still at zoom ${zoom} (needed ${need}); WME refused to zoom. Zoom in manually and Scan again.`);
                         }
                     }
-                    UI.setBusy(true, 'Waiting for WME to finish loading the roads...'); {
-                        let prevN = -1,
-                        stable = 0;
-                        const t0w = Date.now();
-                        let giveUp = t0w + 3000;
-                        while (Date.now() < giveUp) {
-                            await WazeData.refresh(true);
-                            const n = WazeData.inBox(await MapUtil.extent()).length;
-                            if (n === 0)
-                                giveUp = Math.max(giveUp, t0w + 12000); // no roads yet: WME is probably still loading them, so wait longer
-                            let loading = false;
-                            try {
-                                let l = sdk.State.isMapLoading();
-                                if (isPromise(l))
-                                    l = await l;
-                                loading = !!l;
-                            } catch (e) { /* older WME: ignore */ }
-                            const quiet = Date.now() - MapLoad.lastAt >= 900 && !loading;
-                            const need = (n === 0 && WazeData.all().length === 0) ? 6 : 2;
-                            if (n === prevN && quiet) {
-                                if (++stable >= need)
-                                    break;
-                            } else
-                                stable = 0;
-                            prevN = n;
-                            await sleep(500);
-                        }
-                        if (Date.now() >= giveUp)
-                            Log.w('road data was still changing after 3 s; scanning with what is loaded');
-                    }
+                    await this.waitForRoads();
                     let extent = await MapUtil.extent();
                     if (!WazeData.all().length) {
                         await sleep(700);
@@ -2192,13 +2295,15 @@
                     // NEW: Merge continuations before pruning
                     this.mergeCandidates();
                     this.pruneMapped(); // Run prune here so the UI reflects true state before notifying
+                    await EditArea.load();
+                    const area = this.trimToEditArea();
                     // Carry ticks / 1W / flow over to rebuilt candidates that still match an old one.
                     const kept = this.carryOver(previous);
 
                     const t = this._scanTiming || {};
                     Log.i(`scan timings: total ${Math.round(performance.now() - t0)} ms, fetch+decode ${t.fetchMs ?? '?'} ms for ${t.tiles ?? '?'} tiles, ` +
 `candidates: ${stats.added} new / ${stats.merged} merged / ${stats.split} split / ${stats.duplicate} dup`);
-                    UI.notify(`${this._pass.city ? 'City mode. ' : ''}Rescan: ${cleared} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} continued, ${stats.split} split, ${stats.duplicate} dup. Candidates: ${this.liveCount()}.${inView ? '' : ' WARNING: no mapped roads were loaded in view, so the existing-road check could not run. New candidates may lie on top of mapped roads. Wait for the roads to draw, then Scan again.'}}`,
+                    UI.notify(`${this._pass.city ? 'City mode. ' : ''}Rescan: ${cleared} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} continued, ${stats.split} split, ${stats.duplicate} dup. Candidates: ${this.liveCount()}.${this.areaNote(area)}${inView ? '' : ' WARNING: no mapped roads were loaded in view, so the existing-road check could not run. New candidates may lie on top of mapped roads. Wait for the roads to draw, then Scan again.'}}`,
                         !inView ? 'warn' : (stats.added || stats.merged ? 'ok' : 'info'));
                     UI.changed();
                     return stats.added + stats.merged;
@@ -2346,6 +2451,7 @@
                             await sleep(400);
                         }
                     }
+                    await this.waitForRoads(); // compare against the roads as they are now
                     UI.setBusy(true, 'Reading WME segment suggestions...');
                     const api = sdk.DataModel.SegmentSuggestions;
                     if (!api || typeof api.getAll !== 'function')
@@ -2386,9 +2492,11 @@
                     this.mergeCandidates();
 
                     this.pruneMapped();
+                    await EditArea.load();
+                    const area = this.trimToEditArea();
                     const kept = this.carryOver(previous);
                     const short = list.length - stats.added - stats.merged - stats.duplicate;
-                    UI.notify(`Suggestions in view: ${list.length} open. ${previous.length} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} merged, ${stats.duplicate} already listed${short > 0 ? `, ${short} skipped (shorter than ${this.minLen()} m or already on a mapped road)` : ''}. Candidates: ${this.liveCount()}.`,
+                    UI.notify(`Suggestions in view: ${list.length} open. ${previous.length} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} merged, ${stats.duplicate} already listed${short > 0 ? `, ${short} skipped (shorter than ${this.minLen()} m or already on a mapped road)` : ''}. Candidates: ${this.liveCount()}.${this.areaNote(area)}`,
                         stats.added || stats.merged ? 'ok' : 'info');
                     return stats.added + stats.merged;
                 } catch (err) {
@@ -3407,6 +3515,19 @@
                                 onMapped.forEach((c) => { c.selected = false; });
                                 Log.i(`Convert: un-ticked ${onMapped.length} candidate(s) that lie on an already-mapped road: ${onMapped.map((c) => c.id).join(', ')}`);
                                 UI.notify(`${onMapped.length} ticked candidate(s) are already on a mapped road and were un-ticked: ${onMapped.map((c) => c.id).join(', ')}.`, 'warn');
+                                UI.changed();
+                                picked = Candidates.selected();
+                                if (!picked.length)
+                                    return;
+                            }
+                        }
+
+                        {   // drafts outside the editable area are rejected by WME
+                            await EditArea.load();
+                            const outside = picked.filter((c) => !EditArea.allows(c.coords));
+                            if (outside.length) {
+                                outside.forEach((c) => { c.selected = false; });
+                                UI.notify(`${outside.length} ticked candidate(s) reach outside your editable area and were un-ticked: ${outside.map((c) => c.id).join(', ')}. Scan or Import again to trim them.`, 'warn');
                                 UI.changed();
                                 picked = Candidates.selected();
                                 if (!picked.length)
@@ -5660,7 +5781,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                         SuggestionLayer,
                         sdk
                     };
-                    Log.i('Initialised v1.0.10-beta');
+                    Log.i('Initialised v1.0.11-beta');
                 } catch (err) {
                     Log.e('Initialisation failed', err);
                 }
