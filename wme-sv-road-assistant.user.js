@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.12-beta
+// @version      1.0.13-beta
 // @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
@@ -33,6 +33,7 @@
     const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const SCRIPT_ID = 'wme-sv-road-assistant';
     const SCRIPT_NAME = 'WME Street View Road Assistant';
+    const VERSION = '1.0.13-beta';
     const LAYER_COVERAGE = 'Street View Coverage';
     const LAYER_CANDIDATE = 'SV Candidate Roads';
     const LAYER_WME_SUGGESTIONS = 'editSuggestions';
@@ -122,7 +123,10 @@
         responsibilityAcknowledgedAt: 0,
         workflowMode: 'direct', // 'direct' | 'gated'
         forceResetConvert: false,
-        debug: false // NEW: verbose logging
+        debug: false, // NEW: verbose logging
+        theme: 'auto', // 'auto' (follow WME / device) | 'time' | 'day' | 'dark'
+        darkFrom: 19, // hours used when theme = 'time'
+        darkTo: 7
     };
     let sdk = null;
     const Log = {
@@ -1256,6 +1260,13 @@
                             this.data.responsibilityAcknowledgedAt = 0;
                         }
                     }
+                    if (!['auto', 'time', 'day', 'dark'].includes(this.data.theme))
+                        this.data.theme = 'auto';
+                    ['darkFrom', 'darkTo'].forEach((k) => {
+                        const h = this.data[k];
+                        if (!Number.isInteger(h) || h < 0 || h > 23)
+                            this.data[k] = DEFAULT_SETTINGS[k];
+                    });
                     this.save();
                 } catch (e) { /* keep defaults */
                 }
@@ -4444,6 +4455,58 @@
                     }
                 }
             };
+            /* ===== THEME (day / dark) ===== */
+            // Colours are CSS variables on .svra elements; switching theme only changes their data-svra-theme attribute.
+            const Theme = {
+                media: window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null,
+                watching: false,
+                isDark() {
+                    const mode = Settings.get('theme');
+                    if (mode === 'dark')
+                        return true;
+                    if (mode === 'day')
+                        return false;
+                    if (mode === 'time') {
+                        const now = new Date().getHours(),
+                        a = Settings.get('darkFrom'),
+                        b = Settings.get('darkTo');
+                        return a < b ? now >= a && now < b : a > b && (now >= a || now < b); // the second form runs past midnight
+                    }
+                    // auto: WME's own theme (or a dark-mode script) wins; otherwise follow the device
+                    const wz = document.documentElement.getAttribute('wz-theme') || (document.body && document.body.getAttribute('wz-theme'));
+                    if (wz === 'dark' || wz === 'light')
+                        return wz === 'dark';
+                    return !!(this.media && this.media.matches);
+                },
+                name() {
+                    return this.isDark() ? 'dark' : 'day';
+                },
+                apply() {
+                    const name = Theme.name();
+                    document.querySelectorAll('.svra').forEach((el) => {
+                        el.dataset.svraTheme = name;
+                    });
+                    if (UI.pane)
+                        UI.pane.dataset.svraTheme = name;
+                },
+                watch() {
+                    if (this.watching)
+                        return;
+                    this.watching = true;
+                    if (this.media && this.media.addEventListener)
+                        this.media.addEventListener('change', () => this.apply());
+                    const observer = new MutationObserver(() => this.apply());
+                    [document.documentElement, document.body].forEach((el) => observer.observe(el, {
+                            attributes: true,
+                            attributeFilter: ['wz-theme']
+                        }));
+                    setInterval(() => this.apply(), 60000); // for the "by time of day" choice
+                    document.addEventListener('visibilitychange', () => {
+                        if (!document.hidden)
+                            this.apply();
+                    });
+                }
+            };
             /* ===== UI ===== */
             const UI = {
                 pane: null,
@@ -4457,10 +4520,12 @@
                     const style = document.createElement('style');
                     style.textContent = `
         .svra{
-          --svra-bg:#ffffff; --svra-fg:#222222; --svra-fg-dim:#555555; --svra-fg-muted:#888888;
-          --svra-border:#bbbbbb; --svra-border-soft:#e0e0e0; --svra-border-row:#eeeeee;
-          --svra-btn-bg:#f5f5f5; --svra-btn-bg-hover:#e8f0fe; --svra-btn-fg:#222222;
-          --svra-btn-primary-bg:#1a73e8; --svra-btn-primary-bg-hover:#1765cc; --svra-btn-primary-fg:#ffffff;
+          color-scheme:light;
+          --svra-card:#ffffff; --svra-accent:#0b5cbd;
+          --svra-bg:#ffffff; --svra-fg:#1f2328; --svra-fg-dim:#555b63; --svra-fg-muted:#757b83;
+          --svra-border:#d5d7db; --svra-border-soft:#e0e2e6; --svra-border-row:#eaecef;
+          --svra-btn-bg:#ffffff; --svra-btn-bg-hover:#eef4fc; --svra-btn-fg:#1f2328;
+          --svra-btn-primary-bg:#0b5cbd; --svra-btn-primary-bg-hover:#094d9e; --svra-btn-primary-fg:#ffffff;
           --svra-btn-on-bg:#e6f7ec; --svra-btn-on-border:#00a844; --svra-btn-on-fg:#00793a;
           --svra-btn-import-bg:#fff3e0; --svra-btn-import-border:#f9a825; --svra-btn-import-fg:#7a3e00;
           --svra-btn-danger-fg:#c62828; --svra-btn-danger-border:#e57373;
@@ -4473,13 +4538,21 @@
           --svra-zoom-bad-bg:#fff6e0; --svra-zoom-bad-fg:#a15c00;
           --svra-guide-bg:#fff3e0; --svra-guide-fg:#8a4b00;
           --svra-jdot:#1a73e8;
-          font-size:12px;line-height:1.35;background:var(--svra-bg);color:var(--svra-fg);
+          font-family:Rubik,"Open Sans",system-ui,sans-serif;font-size:12px;line-height:1.35;background:var(--svra-bg);color:var(--svra-fg);
         }
+        .svra:not(.svra-modal){padding:6px;border-radius:8px}
+        .svra .head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;background:var(--svra-accent);color:#fff;border-radius:8px;padding:9px 10px 12px;font-size:13px;font-weight:bold}
+        .svra .head .ver{font-size:10px;font-weight:normal;opacity:.85;white-space:nowrap}
+        .svra .card{background:var(--svra-card);border:1px solid var(--svra-border);border-radius:8px;padding:8px;margin:8px 0}
+        .svra .theme-setting{margin-bottom:6px;padding-bottom:6px;border-bottom:1px dashed var(--svra-border-soft)}
+        .svra select,.svra input[type=number]{background:var(--svra-btn-bg);color:var(--svra-fg);border:1px solid var(--svra-border);border-radius:5px;padding:2px 4px}
+        .svra select{max-width:100%}
+        .svra input[type=checkbox]{accent-color:var(--svra-accent)}
         .svra h4{margin:6px 0 4px;font-size:13px;color:var(--svra-fg)}
-        .svra button{margin:2px 2px 2px 0;padding:3px 7px;border:1px solid var(--svra-border);border-radius:4px;background:var(--svra-btn-bg);color:var(--svra-btn-fg);cursor:pointer;font-size:11px}
+        .svra button{margin:2px 2px 2px 0;padding:3px 7px;border:1px solid var(--svra-border);border-radius:5px;background:var(--svra-btn-bg);color:var(--svra-btn-fg);cursor:pointer;font-size:11px}
         .svra button:hover{background:var(--svra-btn-bg-hover)}
         .svra table{width:100%;border-collapse:collapse;margin-bottom:6px}
-        .svra th,.svra td{padding:2px 3px;border-bottom:1px solid var(--svra-border-row);text-align:left;font-size:11px;color:var(--svra-fg)}
+        .svra th,.svra td{padding:2px 1px;border-bottom:1px solid var(--svra-border-row);text-align:left;font-size:11px;color:var(--svra-fg)}
         .svra tr.sel td{background:var(--svra-row-selected-bg)}
         .svra .tag{display:inline-block;padding:0 5px;border-radius:8px;font-size:10px;color:#fff}
         .svra .t-ok{background:var(--svra-tag-ok)}.svra .t-warn{background:var(--svra-tag-warn)}.svra .t-err{background:var(--svra-tag-err)}.svra .t-cand{background:#7e57c2}
@@ -4502,15 +4575,17 @@
         .svra button.busy-import:hover{background:var(--svra-btn-import-bg)}
         .svra button.danger{color:var(--svra-btn-danger-fg);border-color:var(--svra-btn-danger-border)}
         .svra button:disabled{opacity:.45;cursor:default}
-        .svra .sec{margin:8px 0}
+        .svra .sec{overflow-x:auto}
         .svra .sech{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-bottom:3px;border-bottom:2px solid var(--svra-border-soft)}
         .svra .sech .n{background:var(--svra-chip-bg);border-radius:8px;padding:0 6px;font-size:11px;color:var(--svra-fg)}
         .svra .bar{margin-left:auto;display:flex;align-items:center;gap:3px;font-size:11px;color:var(--svra-fg-dim)}
-        .svra td.act{text-align:right;white-space:nowrap}
-        .svra td.act button{padding:1px 6px;margin:0 0 0 2px}
+        .svra td.act{text-align:right;min-width:48px}
+        .svra td.act button{padding:1px 3px;margin:0 0 1px 1px}
+        .svra .card.sec{padding:8px 2px}
         .svra .sub{font-size:10px;color:var(--svra-sub)}
+        .svra .top button,.svra .top button.wide{flex:1 1 auto;padding-left:4px;padding-right:4px}
         .svra .empty{color:var(--svra-fg-muted);padding:6px 2px}
-        .svra details.more{margin:6px 0;border:1px solid var(--svra-border-soft);border-radius:4px;padding:3px 6px}
+        .svra details.more{padding:6px 8px}
         .svra details.more summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--svra-fg)}
         .svra details.more[open] summary{margin-bottom:4px}
         .svra .seam{font-size:10px;padding:0 4px;border-radius:6px;color:#fff;margin-left:2px}
@@ -4537,12 +4612,13 @@
         .svra-modal .ack input{margin-top:2px}
         .svra-modal .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
         .svra-modal .actions button{margin:0;padding:7px 14px;font-size:13px;border-radius:6px}
-        @media (prefers-color-scheme: dark) {
-          .svra{
-            --svra-bg:#1f2328; --svra-fg:#e6e6e6; --svra-fg-dim:#c0c0c0; --svra-fg-muted:#9a9a9a;
-            --svra-border:#4a4a4a; --svra-border-soft:#3a3a3a; --svra-border-row:#2f2f2f;
-            --svra-btn-bg:#2d3136; --svra-btn-bg-hover:#3a3f45; --svra-btn-fg:#e6e6e6;
-            --svra-btn-primary-bg:#3b82f6; --svra-btn-primary-bg-hover:#2563eb; --svra-btn-primary-fg:#ffffff;
+        .svra[data-svra-theme="dark"]{
+            color-scheme:dark;
+            --svra-card:#292a2e; --svra-accent:#1565c0;
+            --svra-bg:#202124; --svra-fg:#e8eaed; --svra-fg-dim:#c3c7cd; --svra-fg-muted:#a3a8b0;
+            --svra-border:#46494f; --svra-border-soft:#44474d; --svra-border-row:#383a40;
+            --svra-btn-bg:#34363b; --svra-btn-bg-hover:#3f4248; --svra-btn-fg:#e8eaed;
+            --svra-btn-primary-bg:#1565c0; --svra-btn-primary-bg-hover:#1976d2; --svra-btn-primary-fg:#ffffff;
             --svra-btn-on-bg:#1e3a2a; --svra-btn-on-border:#34d399; --svra-btn-on-fg:#a7f3d0;
             --svra-btn-import-bg:#3a2e1a; --svra-btn-import-border:#f59e0b; --svra-btn-import-fg:#fcd34d;
             --svra-btn-danger-fg:#f87171; --svra-btn-danger-border:#b91c1c;
@@ -4555,7 +4631,6 @@
             --svra-zoom-bad-bg:#3a2e1a; --svra-zoom-bad-fg:#fcd34d;
             --svra-guide-bg:#3a2e1a; --svra-guide-fg:#fcd34d;
             --svra-jdot:#60a5fa;
-          }
         }
       `;
                     document.head.appendChild(style);
@@ -4564,6 +4639,8 @@
                     tabLabel.title = SCRIPT_NAME;
                     this.pane = tabPane;
                     tabPane.classList.add('svra');
+                    Theme.watch();
+                    Theme.apply();
                     tabPane.addEventListener('click', (e) => this.onClick(e));
                     tabPane.addEventListener('change', (e) => this.onChange(e));
                     this._wireUndoForwarding();
@@ -4893,6 +4970,7 @@
             </div>
           </div>`;
                         document.body.appendChild(overlay);
+                        Theme.apply();
                         const ack = overlay.querySelector('#svra-dlg-ack');
                         const ok = overlay.querySelector('#svra-dlg-ok');
                         const cancel = overlay.querySelector('#svra-dlg-cancel');
@@ -5057,7 +5135,18 @@
                          ? `<table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table>` : `<div class="empty">${empty}</div>`);
                     const nSel = selC + selG;
 
+                    const hourSelect = (key) => `<select data-setting="${key}" aria-label="${key === 'darkFrom' ? 'Dark from' : 'Dark to'}">${Array.from({
+                            length: 24
+                        }, (_, h) => `<option value="${h}" ${s[key] === h ? 'selected' : ''}>${String(h).padStart(2, '0')}:00</option>`).join('')}</select>`;
+                    const themeSetting = `<div class="theme-setting">
+  <label>Theme: <select data-setting="theme">${[['auto', 'Auto (follow WME / device)'], ['time', 'Auto by time of day'], ['day', '&#9728; Day'], ['dark', '&#9790; Dark']]
+                        .map(([v, t]) => `<option value="${v}" ${s.theme === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+  ${s.theme === 'time' ? `<div class="theme-hours">Dark from ${hourSelect('darkFrom')} to ${hourSelect('darkTo')}</div>` : ''}
+</div>`;
+
                     this.pane.innerHTML = `
+<div class="head"><span>Street View Road Assistant</span><span class="ver">v${VERSION}</span></div>
+<div class="card">
 <div class="top">
   <button class="primary" data-action="scan" ${off}>Scan</button>
   <button class="primary wide" data-action="convert"
@@ -5086,12 +5175,13 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
           <button class="${Coverage.visible ? 'on' : ''}" data-action="cov-toggle" title="Street View coverage layer: green = ON, grey = OFF">Street View</button>
           <button class="${s.showGuide ? 'on' : ''}" data-action="guide-toggle" title="Orange scan-area frame: green = ON, grey = OFF">Guide</button>
         </div>
+        </div>
         <div id="svra-zoom" class="zoom"></div>
         <div id="svra-guide" class="zoom guide" style="display:none"></div>
         <div id="svra-msg" class="msg ${(this.status || {}).level || ''}">${(this.status || {}).msg || `Zoom in to ${s.minScanZoom}+ &rarr; Scan &rarr; tick candidates &rarr; Convert &rarr; review and align &rarr; WME Save.`}</div>
         ${State.trash.length ? `<div><button data-action="restore-trash" ${off}>Restore ${State.trash.length} removed candidate(s)</button></div>` : ''}
 
-        <div class="sec">
+        <div class="sec card">
           <div class="sech"><b>Candidates</b><span class="n">${cands.length}</span>
             <span class="bar">
               <button data-action="flip-sel" ${off} title="Swap A and B on the ticked candidates (propagates along junction chains)">&#8646; ticked</button>
@@ -5102,12 +5192,13 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
           <div class="sub">Flow is A&gt;B (A = first point / from-node, B = last point / to-node). Junction-split pieces are shown with a blue dot; a seam badge warns where an existing segment's orientation forces a flow break.</div>
         </div>
 
-        <div class="sec">
+        <div class="sec card">
           <div class="sech"><b>Generated segments</b><span class="n">${gens.length}</span>${warnings ? `<span class="tag t-warn">${warnings} to check</span>` : ''}</div>
           ${table(`<th><input type="checkbox" data-selectall="gen" title="Select all generated segments" ${allG ? 'checked' : ''}></th><th>ID</th><th>Segment</th><th>Status</th><th></th>`, genRows, 'Nothing converted yet.')}
         </div>
 
-        <details class="more"><summary>Settings (saved on change)</summary>
+        <details class="more card"><summary>Settings (saved on change)</summary>
+          ${themeSetting}
           <label>Min map zoom to scan <input type="number" min="10" max="22" data-setting="minScanZoom" value="${s.minScanZoom}"></label>
           <label>Zoom button level <input type="number" min="10" max="22" data-setting="focusZoom" value="${s.focusZoom}"></label>
           <label>Detection radius (m) <input type="number" min="3" max="200" data-setting="detectionRadius" value="${s.detectionRadius}"></label>
@@ -5399,7 +5490,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                     const key = t.dataset.setting;
                     if (!key)
                         return;
-                    const NUMERIC_SETTINGS = new Set(['detectionRadius', 'minCandidateLength', 'maxCandidatesStorage', 'maxDraftCreationBatch', 'maxConvertPerClick', 'maxPendingEdits', 'unverifiedSoftStopPct', 'batchPauseMs', 'convertDelayMs', 'tileSettleMs', 'convertZoom', 'minScanZoom', 'focusZoom', 'highLockBuffer', 'sampleZoom', 'cellPx', 'maxSampleTiles']);
+                    const NUMERIC_SETTINGS = new Set(['detectionRadius', 'minCandidateLength', 'maxCandidatesStorage', 'maxDraftCreationBatch', 'maxConvertPerClick', 'maxPendingEdits', 'unverifiedSoftStopPct', 'batchPauseMs', 'convertDelayMs', 'tileSettleMs', 'convertZoom', 'minScanZoom', 'focusZoom', 'highLockBuffer', 'sampleZoom', 'cellPx', 'maxSampleTiles', 'darkFrom', 'darkTo']);
                     const CLAMPS = {
                         minScanZoom: [10, 22],
                         focusZoom: [10, 22],
@@ -5417,7 +5508,9 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                         highLockBuffer: [0, 100],
                         sampleZoom: [16, 20],
                         cellPx: [1, 4],
-                        maxSampleTiles: [4, 400]
+                        maxSampleTiles: [4, 400],
+                        darkFrom: [0, 23],
+                        darkTo: [0, 23]
                     };
                     let val;
                     if (t.type === 'checkbox')
@@ -5435,6 +5528,8 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                     }
 
                     Settings.set(key, val);
+                    if (['theme', 'darkFrom', 'darkTo'].includes(key))
+                        Theme.apply();
 
                     // NEW — reset the Flow B gate if the user changes the workflow mode
                     if (key === 'workflowMode') {
@@ -5856,7 +5951,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                         SuggestionLayer,
                         sdk
                     };
-                    Log.i('Initialised v1.0.12-beta');
+                    Log.i(`Initialised v${VERSION}`);
                 } catch (err) {
                     Log.e('Initialisation failed', err);
                 }
