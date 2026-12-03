@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.13-beta
+// @version      1.0.14-beta
 // @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
@@ -33,7 +33,7 @@
     const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const SCRIPT_ID = 'wme-sv-road-assistant';
     const SCRIPT_NAME = 'WME Street View Road Assistant';
-    const VERSION = '1.0.13-beta';
+    const VERSION = '1.0.14-beta';
     const LAYER_COVERAGE = 'Street View Coverage';
     const LAYER_CANDIDATE = 'SV Candidate Roads';
     const LAYER_WME_SUGGESTIONS = 'editSuggestions';
@@ -1330,6 +1330,7 @@
         /* ===== WAZE DATA ===== */
         const WazeData = {
             cache: null,
+            drafts: [], // our own unsaved drafts: not connection targets, but they DO count for overlap
             cacheAt: 0,
             refreshing: null,
             CACHE_TTL_MS: 2 * 60 * 1000,
@@ -1339,6 +1340,7 @@
             },
             invalidate() {
                 this.cache = null;
+                this.drafts = [];
                 this.cacheAt = 0;
                 SEG_CACHE.clear();
             },
@@ -1362,8 +1364,8 @@
                             if (!g.saved && g.allIds && g.allIds.length)
                                 g.allIds.forEach((id) => ownDraftIds.add(id));
                         });
-                        this.cache = (segs || [])
-                        .filter((s) => s && s.geometry && s.geometry.coordinates && s.geometry.coordinates.length > 1 && !ownDraftIds.has(s.id))
+                        const mapped = (segs || [])
+                        .filter((s) => s && s.geometry && s.geometry.coordinates && s.geometry.coordinates.length > 1)
                         .map((s) => ({
                                 id: s.id,
                                 roadType: s.roadType,
@@ -1373,6 +1375,8 @@
                                 coords: s.geometry.coordinates,
                                 bbox: Geo.bbox(s.geometry.coordinates)
                             }));
+                        this.cache = mapped.filter((s) => !ownDraftIds.has(s.id));
+                        this.drafts = mapped.filter((s) => ownDraftIds.has(s.id));
                         this.cacheAt = Date.now();
                     } catch (err) {
                         Log.e('WazeData.refresh failed', err);
@@ -1384,6 +1388,10 @@
             },
             inBox(box) {
                 return this.all().filter((s) => Geo.bboxOverlap(s.bbox, box));
+            },
+            // Mapped roads AND our own unsaved drafts. Use for "is there already a road here?".
+            occupiedInBox(box) {
+                return this.inBox(box).concat(this.drafts.filter((s) => Geo.bboxOverlap(s.bbox, box)));
             },
 
             nearest(coord, maxM, pool) {
@@ -2954,9 +2962,11 @@
                 return mergedCount;
             },
 
-            mostlyOnMapped(c) { // true when 60%+ of the candidate lies within the detection radius of an already-mapped road
+            // True when 60%+ of the candidate lies on a road or draft, or a stretch of it runs alongside one.
+            // Crossings, side roads and end-to-end continuations do not count.
+            mostlyOnMapped(c) {
                 const det = this.radiusFor(c);
-                const pool = WazeData.inBox(Geo.bboxPad(Geo.bbox(c.coords), det));
+                const pool = WazeData.occupiedInBox(Geo.bboxPad(Geo.bbox(c.coords), det));
                 if (!pool.length)
                     return false;
                 const pts = Geo.densify(c.coords, 6);
@@ -2964,7 +2974,9 @@
                 for (const p of pts)
                     if (WazeData.nearest(p, det, pool))
                         n++;
-                return pts.length > 0 && n / pts.length >= 0.6;
+                if (pts.length > 0 && n / pts.length >= 0.6)
+                    return true;
+                return runsAlongRoad(Geo.densify(c.coords, 3), pool, det).some(Boolean);
             },
             // After a save: remove candidates that now lie on saved roads, ticked ones included.
             async dropMapped() {
@@ -2983,8 +2995,21 @@
                 if (!allCands.length)
                     return {
                         removed: 0,
-                        split: 0
+                        split: 0,
+                        unticked: []
                     };
+
+                // A ticked candidate stays untouched unless it now overlaps a road or draft.
+                // Then it is un-ticked so the editor can review what is left of it.
+                const unticked = [];
+                for (const c of allCands) {
+                    if (c.selected && this.mostlyOnMapped(c)) {
+                        c.selected = false;
+                        unticked.push(c.id);
+                    }
+                }
+                if (unticked.length)
+                    Log.i(`overlap check: un-ticked ${unticked.join(', ')} (on a road or unsaved draft)`);
 
                 let removed = 0;
                 let split = 0;
@@ -3053,9 +3078,9 @@
                         continue;
 
                     const det = this.radiusFor(c);
-                    // Only real mapped roads — do NOT prune a candidate because of our own
-                    // unsaved drafts, otherwise the 2nd, 3rd, … Convert clicks do nothing.
-                    const combinedPool = WazeData.inBox(Geo.bboxPad(Geo.bbox(c.coords), det));
+                    // Mapped roads and our own unsaved drafts. Candidates that only touch a draft
+                    // (junction, continuation) survive, so later Convert clicks still work.
+                    const combinedPool = WazeData.occupiedInBox(Geo.bboxPad(Geo.bbox(c.coords), det));
 
                     if (!combinedPool.length)
                         continue;
@@ -3076,7 +3101,8 @@
 
                     // Partial Split
                     const fine = Geo.densify(c.coords, 3);
-                    const on = fine.map((p) => !!WazeData.nearest(p, 3, combinedPool));
+                    const mappedPool = WazeData.inBox(Geo.bboxPad(Geo.bbox(c.coords), det));
+                    const on = fine.map((p) => !!WazeData.nearest(p, 3, mappedPool));
                     // Also cut stretches that run alongside a mapped road inside the detection radius.
                     // Crossings and side roads leaving at an angle are not "alongside".
                     runsAlongRoad(fine, combinedPool, det).forEach((v, i) => {
@@ -3149,7 +3175,8 @@
 
                 return {
                     removed,
-                    split
+                    split,
+                    unticked
                 };
             },
             selected() {
@@ -3321,7 +3348,7 @@
                 if (live && live.status === 'Candidate')
                     return false;
                 const det = Candidates.radiusFor(snap);
-                const segs = WazeData.inBox(Geo.bboxPad(Geo.bbox(snap.coords), det));
+                const segs = WazeData.occupiedInBox(Geo.bboxPad(Geo.bbox(snap.coords), det));
                 if (segs.length) {
                     const pts = Geo.densify(snap.coords, 6);
                     if (pts.filter((p) => WazeData.nearest(p, det, segs)).length / pts.length >= 0.7)
@@ -3546,10 +3573,8 @@
                     this._waiting = true;
                     try {
                         await WazeData.refresh(true);
-                        // Do NOT prune here. After the first pass, State.generated contains
-                        // our own drafts with status 'OK'; pruneMapped() would delete any
-                        // ticked candidate within detectionRadius of them, silently making
-                        // the 2nd/3rd/… Convert clicks do nothing. Scan already prunes.
+                        // No full prune here: the safety net below un-ticks (and reports)
+                        // anything lying on a mapped road or on one of our unsaved drafts.
                         picked = Candidates.selected();
                         if (!picked.length)
                             return;
@@ -3558,7 +3583,7 @@
                             if (onMapped.length) {
                                 onMapped.forEach((c) => { c.selected = false; });
                                 Log.i(`Convert: un-ticked ${onMapped.length} candidate(s) that lie on an already-mapped road: ${onMapped.map((c) => c.id).join(', ')}`);
-                                UI.notify(`${onMapped.length} ticked candidate(s) are already on a mapped road and were un-ticked: ${onMapped.map((c) => c.id).join(', ')}.`, 'warn');
+                                UI.notify(`${onMapped.length} ticked candidate(s) are already on a road or unsaved draft and were un-ticked: ${onMapped.map((c) => c.id).join(', ')}.`, 'warn');
                                 UI.changed();
                                 picked = Candidates.selected();
                                 if (!picked.length)
@@ -4009,6 +4034,10 @@
                     WazeData.invalidate();
                     await WazeData.refresh(true);
                     await this.validate();
+                    const after = Candidates.pruneMapped();
+                    if (after.removed || after.split || after.unticked.length)
+                        Log.i(`${lbl()}: after drafting, ${after.removed} candidate(s) removed, ${after.split} trimmed, ${after.unticked.length} un-ticked`);
+                    UI.changed();
                     this._runCreated = (this._runCreated || 0) + created;
 
                     const remainingCount = Candidates.selected().filter((x) => !run.skipped.has(x.id)).length;
@@ -4025,6 +4054,8 @@
                         this._stop = false;
                         UI.setConverting(false);
                     }
+                    if (after.unticked.length)
+                        message += ` ${after.unticked.join(', ')} overlapped a road or draft: un-ticked and trimmed or removed.`;
                     if (failed)
                         message += ` ${failed} refused.`;
                     if (rejected)
@@ -5662,7 +5693,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                                 // from being removed here — no further change is required, but
                                 // we keep the refresh so unticked stale candidates get pruned.
                                 const pruned = Candidates.pruneMapped();
-                                if (pruned.removed > 0 || pruned.split > 0)
+                                if (pruned.removed > 0 || pruned.split > 0 || pruned.unticked.length)
                                     UI.changed();
                             } catch (err) {
                                 Log.e('map-data-loaded', err);
