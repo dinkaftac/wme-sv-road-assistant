@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.16-beta
+// @version      1.0.17-beta
 // @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
@@ -33,7 +33,7 @@
     const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const SCRIPT_ID = 'wme-sv-road-assistant';
     const SCRIPT_NAME = 'WME Street View Road Assistant';
-    const VERSION = '1.0.16-beta';
+    const VERSION = '1.0.17-beta';
     const LAYER_COVERAGE = 'Street View Coverage';
     const LAYER_CANDIDATE = 'SV Candidate Roads';
     const LAYER_WME_SUGGESTIONS = 'editSuggestions';
@@ -127,6 +127,8 @@
         candidateWidth: 2, // thickness of the candidate lines on the map (1-8)
         mergeJunctions: false, // connect new drafts that meet end to end (shared junction node)
         createCrossings: false, // create a junction where a new draft crosses an earlier draft
+        gapWarn: true, // tell when a scanned area is missing many segments
+        gapWarnPct: 20, // ...above this share (percent)
         crossElevated: false, // ...even when the two drafts have different elevations
         theme: 'auto', // 'auto' (follow WME / device) | 'time' | 'day' | 'dark'
         darkFrom: 19, // hours used when theme = 'time'
@@ -2288,12 +2290,16 @@
                                     coords: e
                                 })), [(extent[0] + extent[2]) / 2, midLat], this._pass.spacing) : null;
 
+                    let gapTotal = 0, gapMapped = 0;
                     for (const k of cells) {
                         const c = cellCenter(k);
                         if (c[0] < extent[0] || c[0] > extent[2] || c[1] < extent[1] || c[1] > extent[3])
                             continue;
-                        if (index && index.near(c[0], c[1], detection))
+                        gapTotal++;
+                        if (index && index.near(c[0], c[1], detection)) {
+                            gapMapped++;
                             continue;
+                        }
                         if (candIndex && candIndex.near(c[0], c[1], this._pass.spacing))
                             continue;
                         free.add(k);
@@ -2322,11 +2328,12 @@
                     const area = this.trimToEditArea();
                     // Carry ticks / 1W / flow over to rebuilt candidates that still match an old one.
                     const kept = this.carryOver(previous);
+                    const gapMsg = GapLink.setSv(extent, gapTotal, gapMapped);
 
                     const t = this._scanTiming || {};
                     Log.i(`scan timings: total ${Math.round(performance.now() - t0)} ms, fetch+decode ${t.fetchMs ?? '?'} ms for ${t.tiles ?? '?'} tiles, ` +
 `candidates: ${stats.added} new / ${stats.merged} merged / ${stats.split} split / ${stats.duplicate} dup`);
-                    UI.notify(`${this._pass.city ? 'City mode. ' : ''}Rescan: ${cleared} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} continued, ${stats.split} split, ${stats.duplicate} dup. Candidates: ${this.liveCount()}.${this.areaNote(area)}${inView ? '' : ' WARNING: no mapped roads were loaded in view, so the existing-road check could not run. New candidates may lie on top of mapped roads. Wait for the roads to draw, then Scan again.'}}`,
+                    UI.notify(`${this._pass.city ? 'City mode. ' : ''}Rescan: ${cleared} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} continued, ${stats.split} split, ${stats.duplicate} dup. Candidates: ${this.liveCount()}.${this.areaNote(area)}${inView ? '' : ' WARNING: no mapped roads were loaded in view, so the existing-road check could not run. New candidates may lie on top of mapped roads. Wait for the roads to draw, then Scan again.'}${gapMsg}}`,
                         !inView ? 'warn' : (stats.added || stats.merged ? 'ok' : 'info'));
                     UI.changed();
                     return stats.added + stats.merged;
@@ -2519,7 +2526,10 @@
                     const area = this.trimToEditArea();
                     const kept = this.carryOver(previous);
                     const short = list.length - stats.added - stats.merged - stats.duplicate;
-                    UI.notify(`Suggestions in view: ${list.length} open. ${previous.length} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} merged, ${stats.duplicate} already listed${short > 0 ? `, ${short} skipped (shorter than ${this.minLen()} m or already on a mapped road)` : ''}. Candidates: ${this.liveCount()}.${this.areaNote(area)}`,
+                    const sugLen = list.reduce((a, x) => a + Geo.length(x.geometry.coordinates), 0);
+                    const roadLen = WazeData.inBox(ext).reduce((a, x) => a + (x.coords && x.coords.length > 1 ? Geo.length(x.coords) : 0), 0);
+                    const gapMsg = GapLink.setSug(ext, list.length, sugLen, roadLen);
+                    UI.notify(`Suggestions in view: ${list.length} open. ${previous.length} old refreshed (${kept} kept ticks/settings), +${stats.added} new, ${stats.merged} merged, ${stats.duplicate} already listed${short > 0 ? `, ${short} skipped (shorter than ${this.minLen()} m or already on a mapped road)` : ''}. Candidates: ${this.liveCount()}.${this.areaNote(area)}${gapMsg}`,
                         stats.added || stats.merged ? 'ok' : 'info');
                     return stats.added + stats.merged;
                 } catch (err) {
@@ -5493,6 +5503,8 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
           <label>Candidate line thickness (1-8) <input type="number" min="1" max="8" data-setting="candidateWidth" value="${s.candidateWidth}"></label>
           <label title="After Convert, drafts whose ends meet (junction pieces) share one junction node. Only drafts are connected to each other, never existing roads."><input type="checkbox" data-setting="mergeJunctions" ${s.mergeJunctions ? 'checked' : ''}> Connect new drafts that meet end to end (merge junction nodes)</label>
           <label title="Uses WME's Create junction on two drafts that cross. Existing roads are never touched."><input type="checkbox" data-setting="createCrossings" ${s.createCrossings ? 'checked' : ''}> Create a junction where a new draft crosses an earlier draft</label>
+          <label title="After a scan or an import, warn when the share of unmapped Street View coverage, or of open suggestions against mapped road, is above the limit. The Segment Validator shows the same notice."><input type="checkbox" data-setting="gapWarn" ${s.gapWarn ? 'checked' : ''}> Warn when a scanned area is missing many segments</label>
+          <label>Warn above (%) <input type="number" min="1" max="100" data-setting="gapWarnPct" value="${s.gapWarnPct}"></label>
           <label style="margin-left:18px" title="Normally a crossing with a different elevation (bridge, tunnel) is left alone."><input type="checkbox" data-setting="crossElevated" ${s.crossElevated ? 'checked' : ''} ${s.createCrossings ? '' : 'disabled'}> Also when their elevations differ</label>
           <label><input type="checkbox" data-setting="autoCoverage" ${s.autoCoverage ? 'checked' : ''}> Auto show/hide coverage with Street View</label>
 		            <label><input type="checkbox" data-setting="responsibilityAcknowledged" ${s.responsibilityAcknowledged ? 'checked' : ''}> I have read the responsibility statement (uncheck to be asked again)</label>
@@ -5755,7 +5767,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                     const key = t.dataset.setting;
                     if (!key)
                         return;
-                    const NUMERIC_SETTINGS = new Set(['detectionRadius', 'minCandidateLength', 'maxCandidatesStorage', 'maxDraftCreationBatch', 'maxConvertPerClick', 'maxPendingEdits', 'unverifiedSoftStopPct', 'batchPauseMs', 'convertDelayMs', 'tileSettleMs', 'convertZoom', 'minScanZoom', 'focusZoom', 'highLockBuffer', 'sampleZoom', 'cellPx', 'maxSampleTiles', 'darkFrom', 'darkTo', 'candidateWidth']);
+                    const NUMERIC_SETTINGS = new Set(['detectionRadius', 'minCandidateLength', 'maxCandidatesStorage', 'maxDraftCreationBatch', 'maxConvertPerClick', 'maxPendingEdits', 'unverifiedSoftStopPct', 'batchPauseMs', 'convertDelayMs', 'tileSettleMs', 'convertZoom', 'minScanZoom', 'focusZoom', 'highLockBuffer', 'sampleZoom', 'cellPx', 'maxSampleTiles', 'darkFrom', 'darkTo', 'candidateWidth', 'gapWarnPct']);
                     const CLAMPS = {
                         minScanZoom: [10, 22],
                         focusZoom: [10, 22],
@@ -5775,6 +5787,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                         cellPx: [1, 4],
                         maxSampleTiles: [4, 400],
                         candidateWidth: [1, 8],
+                        gapWarnPct: [1, 100],
                         darkFrom: [0, 23],
                         darkTo: [0, 23]
                     };
@@ -6207,6 +6220,38 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
 
             /* ===== BUSY SIGNAL (shared with Segment Validator) ===== */
             // A timestamp on the page, refreshed while we work. It goes stale by itself if this script dies.
+            /* ===== MISSING-SEGMENT SHARE (shared with Segment Validator) ===== */
+            const GapLink = {
+                d: {sv: null, sug: null},
+                limit() { return Settings.get('gapWarnPct'); },
+                setSv(ext, total, mapped) {
+                    this.d.sv = total >= 20 ? {pct: Math.round(100 * (total - mapped) / total), total, mapped} : null;
+                    return this.publish(ext);
+                },
+                setSug(ext, n, sugLen, roadLen) {
+                    const all = sugLen + roadLen;
+                    this.d.sug = n > 0 && all > 0 ? {pct: Math.round(100 * sugLen / all), n, sugM: Math.round(sugLen), roadM: Math.round(roadLen)} : null;
+                    return this.publish(ext);
+                },
+                publish(ext) {
+                    const on = Settings.get('gapWarn');
+                    const lim = this.limit();
+                    const parts = [];
+                    if (this.d.sv && this.d.sv.pct > lim)
+                        parts.push(`${this.d.sv.pct}% of the Street View coverage is not on a mapped road`);
+                    if (this.d.sug && this.d.sug.pct > lim)
+                        parts.push(`open suggestions are ${this.d.sug.pct}% of the mapped road length (${this.d.sug.n} suggestions)`);
+                    const text = parts.length ? `This area may be missing more than ${lim}% of its segments: ${parts.join('; ')}.` : '';
+                    try {
+                        const el = document.documentElement;
+                        if (on && text)
+                            el.setAttribute('data-svra-gap', JSON.stringify({t: Date.now(), bbox: ext, limit: lim, sv: this.d.sv, sug: this.d.sug, text}));
+                        else
+                            el.removeAttribute('data-svra-gap');
+                    } catch (e) {}
+                    return on && text ? ' NOTICE: ' + text : '';
+                }
+            };
             const BusyLink = {
                 idleAt: 0,
                 tick() {
