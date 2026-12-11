@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.18-beta
+// @version      1.0.19-beta
 // @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
@@ -33,7 +33,7 @@
     const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const SCRIPT_ID = 'wme-sv-road-assistant';
     const SCRIPT_NAME = 'WME Street View Road Assistant';
-    const VERSION = '1.0.18-beta';
+    const VERSION = '1.0.19-beta';
     const LAYER_COVERAGE = 'Street View Coverage';
     const LAYER_CANDIDATE = 'SV Candidate Roads';
     const LAYER_WME_SUGGESTIONS = 'editSuggestions';
@@ -3209,6 +3209,20 @@
             selected() {
                 return [...State.candidates.values()].filter((c) => c.selected && c.status === 'Candidate');
             },
+            // One click: tick every candidate visible in the current map view, untick all others.
+            async selectInView() {
+                const ext = await MapUtil.extent();
+                let n = 0;
+                State.candidates.forEach((c) => {
+                    if (c.status !== 'Candidate')
+                        return;
+                    const inView = !!(c.coords && c.coords.length > 1 && Geo.bboxOverlap(Geo.bbox(c.coords), ext));
+                    c.selected = inView;
+                    if (inView)
+                        n++;
+                });
+                return n;
+            },
             selectAll(on) {
                 State.candidates.forEach((c) => {
                     if (c.status === 'Candidate')
@@ -5464,6 +5478,7 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
         <div class="sec card">
           <div class="sech"><b>Candidates</b><span class="n">${cands.length}</span>
             <span class="bar">
+              <button data-action="sel-view" ${off} title="Tick only the candidates in the current map view (all others are un-ticked). Use the header checkbox to tick all.">&#9745; in view</button>
               <button data-action="flip-sel" ${off} title="Swap A and B on the ticked candidates (propagates along junction chains)">&#8646; ticked</button>
               <button data-action="oneway-sel" ${off} title="Switch the ticked candidates between two-way and one-way">1W/2W ticked</button>
             </span>
@@ -5633,6 +5648,13 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
                                     Candidates.toggleOneWay(c);
                                     this.changed();
                                 }
+                                break;
+                            }
+                        case 'sel-view': {
+                                Candidates.selectInView().then((n) => {
+                                    this.notify(n ? `${n} candidate(s) in view ticked; others un-ticked.` : 'No candidates in the current view.', n ? 'ok' : 'warn');
+                                    this.changed();
+                                }).catch((e) => Log.w('select in view failed', e));
                                 break;
                             }
                         case 'flip-sel': {
