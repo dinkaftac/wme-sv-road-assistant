@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.19-beta
+// @version      1.0.20-beta
 // @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
@@ -33,7 +33,7 @@
     const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const SCRIPT_ID = 'wme-sv-road-assistant';
     const SCRIPT_NAME = 'WME Street View Road Assistant';
-    const VERSION = '1.0.19-beta';
+    const VERSION = '1.0.20-beta';
     const LAYER_COVERAGE = 'Street View Coverage';
     const LAYER_CANDIDATE = 'SV Candidate Roads';
     const LAYER_WME_SUGGESTIONS = 'editSuggestions';
@@ -1328,6 +1328,48 @@
         };
         const nextId = (p) => `${p}-${String(++State.counters[p]).padStart(3, '0')}`;
         const idNum = (id) => parseInt(String(id).split('-')[1], 10) || 0;
+
+        /* ===== CANDIDATE STORE (survives page reload) ===== */
+        const CandStore = {
+            KEY: 'wme-svra-candidates',
+            _t: null,
+            save() {
+                clearTimeout(this._t);
+                this._t = setTimeout(() => this.saveNow(), 400);
+            },
+            saveNow() {
+                try {
+                    const list = [...State.candidates.values()].filter((c) => c && c.status === 'Candidate' && c.coords && c.coords.length > 1);
+                    if (!list.length) {
+                        localStorage.removeItem(this.KEY);
+                        return;
+                    }
+                    localStorage.setItem(this.KEY, JSON.stringify({ v: 1, at: Date.now(), C: State.counters.C, list }));
+                } catch (e) {
+                    Log.w('CandStore.save failed (storage full or blocked)', e);
+                }
+            },
+            load() {
+                try {
+                    const d = JSON.parse(localStorage.getItem(this.KEY) || 'null');
+                    if (!d || !Array.isArray(d.list))
+                        return 0;
+                    let n = 0;
+                    d.list.forEach((c) => {
+                        if (!c || !c.id || !Array.isArray(c.coords) || c.coords.length < 2 || State.candidates.has(c.id))
+                            return;
+                        State.candidates.set(c.id, { ...c, status: 'Candidate', connected: false });
+                        State.counters.C = Math.max(State.counters.C, idNum(c.id));
+                        n++;
+                    });
+                    State.counters.C = Math.max(State.counters.C, Number(d.C) || 0);
+                    return n;
+                } catch (e) {
+                    Log.w('CandStore.load failed', e);
+                    return 0;
+                }
+            }
+        };
 
         /* ===== SEGMENT CACHE ===== */
         const SEG_CACHE = new Map();
@@ -5073,6 +5115,7 @@
                     }
                 },
                 changed() {
+                    CandStore.save();
                     this.refresh();
                     try {
                         CandidateLayer.refresh();
@@ -6340,6 +6383,15 @@ ${gated ? `<div class="notice"><b>Convert is paused (gated workflow).</b> ${nUnv
 
                     Settings.load();
                     await WazeData.refresh();
+                    const restored = CandStore.load();
+                    if (restored) {
+                        Log.i(`Restored ${restored} candidate(s) from last session`);
+                        try {
+                            Candidates.pruneMapped();
+                        } catch (e) {
+                            Log.w('prune after restore failed', e);
+                        }
+                    }
                     Coverage.init();
                     CandidateLayer.init();
                     await SuggestionLayer.init();
