@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Street View Road Assistant
 // @namespace    https://github.com/dinkaftac/wme-sv-road-assistant
-// @version      1.0.20-beta
+// @version      1.0.21-beta
 // @description  Manual assistance for editors: proposes draft segments over Street View coverage gaps. Every draft must be reviewed, aligned to the road centerline and checked against current imagery before the editor saves in WME. Nothing is saved automatically and no existing road is modified.
 // @author       dinkaftac (https://github.com/dinkaftac)
 // @license      MIT
@@ -33,7 +33,7 @@
     const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const SCRIPT_ID = 'wme-sv-road-assistant';
     const SCRIPT_NAME = 'WME Street View Road Assistant';
-    const VERSION = '1.0.20-beta';
+    const VERSION = '1.0.21-beta';
     const LAYER_COVERAGE = 'Street View Coverage';
     const LAYER_CANDIDATE = 'SV Candidate Roads';
     const LAYER_WME_SUGGESTIONS = 'editSuggestions';
@@ -947,6 +947,33 @@
         },
         allows(coords) {
             return !this.polys || Geo.densify(coords, 3).every((p) => this._safe(p, 3));
+        },
+        // The area or cell picked in Segment Validator, if it is installed and that area is on screen.
+        picked(view) {
+            try {
+                const data = JSON.parse(document.documentElement.getAttribute('data-wsv-area') || 'null');
+                if (!data || !view)
+                    return null;
+                const onScreen = data.polygons.some((rings) => Geo.bboxOverlap(Geo.bbox(rings[0]), view));
+                return onScreen ? data : null;
+            } catch (err) {
+                return null;
+            }
+        },
+        // Parts of a line inside the picked cell. No margin, so roads meet cleanly at cell borders.
+        clipTo(cell, coords) {
+            const inside = (p) => cell.polygons.some((rings) => rings.reduce((v, ring) => v !== this._inRing(p, ring), false));
+            const dense = Geo.densify(coords, 3);
+            if (dense.every(inside))
+                return [coords];
+            const runs = [[]];
+            for (const p of dense) {
+                if (inside(p))
+                    runs[runs.length - 1].push(p);
+                else if (runs[runs.length - 1].length)
+                    runs.push([]);
+            }
+            return runs.filter((r) => r.length > 1).map((r) => Geo.simplify(r, 1));
         },
         // Parts of a line that lie inside. Returns the same array object when nothing is cut.
         clip(coords) {
@@ -2195,7 +2222,8 @@
             },
 
             // Cut candidates back to the editable area; delete those entirely outside it.
-            trimToEditArea() {
+            // cell: Segment Validator's picked area. It only limits candidates that are new in this pass.
+            trimToEditArea(cell, before) {
                 const result = {
                     removed: 0,
                     trimmed: 0
@@ -2203,7 +2231,12 @@
                 for (const c of[...State.candidates.values()]) {
                     if (c.status !== 'Candidate')
                         continue;
-                    const pieces = EditArea.clip(c.coords);
+                    let pieces = EditArea.clip(c.coords);
+                    if (cell && !before.has(c.id)) {
+                        const limited = pieces.flatMap((piece) => EditArea.clipTo(cell, piece));
+                        if (limited.length !== pieces.length || limited.some((piece, i) => piece !== pieces[i]))
+                            pieces = limited;
+                    }
                     if (pieces.length === 1 && pieces[0] === c.coords)
                         continue;
                     const minLen = Math.min(this.minLen(), c.radius && c.radius < Settings.get('detectionRadius') ? 20 : Infinity);
@@ -2230,9 +2263,10 @@
                 return result;
             },
             areaNote(r) {
+                const limit = r.cell ? `Limited to "${r.cell}" (Segment Validator). ` : '';
                 if (!EditArea.polys)
-                    return ' Your editable area could not be read, so check candidates near its edge.';
-                return r.removed || r.trimmed ? ` Editable area: ${r.removed} outside removed, ${r.trimmed} trimmed at the edge.` : '';
+                    return ` ${limit}Your editable area could not be read, so check candidates near its edge.`;
+                return r.removed || r.trimmed ? ` ${limit}Editable area: ${r.removed} outside removed, ${r.trimmed} trimmed at the edge.` : limit && ` ${limit}`;
             },
 
             async scan() {
@@ -2285,6 +2319,7 @@
                     }
 
                     const mapZoom = await MapUtil.zoom();
+                    const before = new Set(State.candidates.keys());
                     this._pass = this.limits(mapZoom);
                     const detection = this._pass.radius;
                     const plan = planScan(extent);
@@ -2380,7 +2415,9 @@
                     this.mergeCandidates();
                     this.pruneMapped(); // Run prune here so the UI reflects true state before notifying
                     await EditArea.load();
-                    const area = this.trimToEditArea();
+                    const cell = EditArea.picked(await MapUtil.extent());
+                    const area = this.trimToEditArea(cell, before);
+                    area.cell = cell && cell.name;
                     // Carry ticks / 1W / flow over to rebuilt candidates that still match an old one.
                     const kept = this.carryOver(previous);
                     const gapMsg = GapLink.setSv(extent, gapTotal, gapMapped, roadsStable);
@@ -2552,6 +2589,7 @@
                     const previous = list.length ? this.clearInFrame(ext, 'google') : [];
                     if (State.candidates.size)
                         this.pruneMapped();
+                    const before = new Set(State.candidates.keys());
                     this._pass = this.limits(await MapUtil.zoom());
                     const wazeSegs = WazeData.inBox(Geo.bboxPad(ext, this._pass.radius + 50));
                     const stats = {
@@ -2578,7 +2616,9 @@
 
                     this.pruneMapped();
                     await EditArea.load();
-                    const area = this.trimToEditArea();
+                    const cell = EditArea.picked(await MapUtil.extent());
+                    const area = this.trimToEditArea(cell, before);
+                    area.cell = cell && cell.name;
                     const kept = this.carryOver(previous);
                     const short = list.length - stats.added - stats.merged - stats.duplicate;
                     const sugLen = list.reduce((a, x) => a + Geo.length(x.geometry.coordinates), 0);
